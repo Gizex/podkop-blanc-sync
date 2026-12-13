@@ -1,0 +1,5 @@
+# Одна строка https, без кавычек. Комментарии и пустые строки пропускаются.
+# Положить на роутер: /etc/podkop-sub/blanc.url
+# chmod 600 /etc/podkop-sub/blanc.url
+# В git только этот пример. Живой URL сюда не копировать.
+https://example.invalid/s/TOKEN
