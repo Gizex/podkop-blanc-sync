@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import json
+import os
 import tempfile
 import unittest
 import urllib.parse
@@ -220,17 +222,26 @@ class TickTest(unittest.TestCase):
             calls.append(repair)
             return 0
 
-        with (
-            mock.patch.object(sync.time, "time", return_value=now),
-            mock.patch.object(sync, "read_uci_links", return_value=[]),
-            mock.patch.object(sync, "probe_hosts", return_value=snap),
-            mock.patch.object(sync, "write_liveness"),
-            mock.patch.object(sync, "read_schedule", return_value=due),
-            mock.patch.object(sync, "read_ts", return_value=now - attempt_age),
-            mock.patch.object(sync, "run_sync", fake_sync),
-            mock.patch.object(sync, "log"),
-        ):
-            sync.tick(check=check, force=force)
+        fd, name = tempfile.mkstemp()
+        os.close(fd)
+        url_path = Path(name)
+        url_path.write_text("https://example.invalid/s/token\n", encoding="utf-8")
+        try:
+            with (
+                mock.patch.object(sync.time, "time", return_value=now),
+                mock.patch.object(sync, "URL_FILE", url_path),
+                mock.patch.object(sync, "SIRIUS_URL", Path("/nonexistent/sirius.url")),
+                mock.patch.object(sync, "read_uci_links", return_value=[]),
+                mock.patch.object(sync, "probe_hosts", return_value=snap),
+                mock.patch.object(sync, "write_liveness"),
+                mock.patch.object(sync, "read_schedule", return_value=due),
+                mock.patch.object(sync, "read_ts", return_value=now - attempt_age),
+                mock.patch.object(sync, "run_sync", fake_sync),
+                mock.patch.object(sync, "log"),
+            ):
+                sync.tick(check=check, force=force)
+        finally:
+            url_path.unlink(missing_ok=True)
         return calls
 
     def test_healthy_and_not_due_does_nothing(self) -> None:
@@ -282,6 +293,73 @@ class ScheduleTest(unittest.TestCase):
         for _ in range(50):
             nxt = sync.plan_next(0, None, failed=True)
             self.assertTrue(sync.RETRY_MIN_S <= nxt <= sync.RETRY_MAX_S)
+
+
+class OtherProvidersTest(unittest.TestCase):
+    def test_sirius_keeps_tls_and_drops_rf_word(self) -> None:
+        def tls(name: str, host: str) -> str:
+            return uri(name, host=host).replace("security=reality", "security=tls")
+
+        kept, dropped = sync.filter_links(
+            [tls("Germany", "1.1.1.1"), tls("РФ", "2.2.2.2"), tls("Серфинг", "3.3.3.3")],
+            sync.sirius_provider(),
+        )
+        self.assertEqual(
+            [sync.name_of(item) for item in kept],
+            ["SiriusVPN · Germany", "SiriusVPN · Серфинг"],
+        )
+        self.assertEqual(dropped, ["рф: РФ"])
+
+    def test_merge_replaces_only_updated_providers(self) -> None:
+        hh = uri("HoneyHole · FI")
+        blanc = uri("BlancVPN · A", host="1.1.1.1")
+        sirius = uri("SiriusVPN · One", host="2.2.2.2")
+        new_blanc = uri("BlancVPN · B", host="9.9.9.9")
+        merged = sync.merge_links([hh, blanc, sirius], {"blanc": [new_blanc]})
+        self.assertEqual(merged, [hh, new_blanc, sirius])
+
+    def test_build_next_does_not_require_sirius(self) -> None:
+        current = [uri("HoneyHole · FI"), uri("BlancVPN · old", host="1.1.1.1")]
+        extra = [uri(f"BlancVPN · {index}", host=f"10.0.0.{index}") for index in range(5)]
+        nxt, hh, _other, sirius = sync.build_next(current, extra)
+        self.assertEqual(len(hh), 1)
+        self.assertEqual(sirius, [])
+        self.assertEqual(len(nxt), 6)
+
+    def test_overlay_adds_provider_and_fetch_servers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "providers.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "fetch_servers": ["203.0.113.5"],
+                        "providers": [
+                            {
+                                "id": "example",
+                                "prefix": "ExampleVPN",
+                                "url_file": "/etc/podkop-sub/example.url",
+                                "min_kept": 2,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.object(sync, "PROVIDERS_FILE", path):
+                specs = sync.load_providers()
+                self.assertEqual([spec.id for spec in specs], ["blanc", "sirius", "example"])
+                self.assertEqual(specs[2].min_kept, 2)
+                self.assertEqual(sync.provider(uri("ExampleVPN · A")), "example")
+                self.assertEqual(sync.provider(uri("HoneyHole · FI")), "hh")
+                self.assertEqual(sync.load_fetch_servers(), frozenset({"203.0.113.5"}))
+
+    def test_schedule_keeps_other_providers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "schedule.json"
+            sync.write_provider_schedule("sirius", 50, path)
+            sync.write_schedule(10, path)
+            self.assertEqual(sync.read_schedule(path), 10)
+            self.assertEqual(sync.read_provider_schedule("sirius", path), 50)
 
 
 if __name__ == "__main__":

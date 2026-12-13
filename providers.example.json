@@ -1,0 +1,13 @@
+{
+  "providers": [
+    {
+      "id": "example",
+      "prefix": "ExampleVPN",
+      "url_file": "/etc/podkop-sub/example.url",
+      "min_kept": 1,
+      "name_drop": ["whitelist"],
+      "transports": ["tcp"],
+      "tcp_security": ["tls", "reality"]
+    }
+  ]
+}

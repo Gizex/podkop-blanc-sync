@@ -1,10 +1,10 @@
 # Агенту: поставить podkop-blanc-sync
 
-Читай этот файл до любых команд на роутере. Скрипт подменяет только Blanc Extra в urltest podkop. Подробности поведения — в [README.md](README.md).
+Читай этот файл до любых команд на роутере. Скрипт обновляет подписки urltest, для которых есть url-файл: Blanc и Sirius вшиты, следующий провайдер добавляется через `providers.json`. Подробности — в [README.md](README.md). HoneyHole скрипт не качает.
 
 ## Сначала проверь, не стоит ли уже
 
-Если на роутере есть `/usr/bin/podkop-blanc-sync` и в `/etc/crontabs/root` ровно одна строка `*/5 * * * * /usr/bin/podkop-blanc-sync`, установка не нужна. Обновляй бинарник только когда об этом попросили: сравни `sha256sum` локального `podkop-blanc-sync.py` и файла на роутере, затем залей новый. Cron, `blanc.url` и `client.json` при обновлении бинарника не трогай. `podkop reload` для смены скрипта не нужен: следующий тик cron подхватит файл.
+Если на роутере есть `/usr/bin/podkop-blanc-sync` и в `/etc/crontabs/root` ровно одна строка `*/5 * * * * /usr/bin/podkop-blanc-sync`, установка не нужна. Обновляй бинарник только когда об этом попросили: сравни `sha256sum` локального `podkop-blanc-sync.py` и файла на роутере, затем залей новый. Cron, url-файлы и `client.json` при обновлении бинарника не трогай. `podkop reload` для смены скрипта не нужен: следующий тик cron подхватит файл.
 
 ## Чего не делать
 
@@ -13,7 +13,7 @@
 - `--force` пишет UCI и может сделать reload. До «да» допустим только `--check`.
 - Не создавать новый `client.json`, если файл уже есть. Новый hwid панель считает новым устройством.
 - Не дописывать вторую строку cron и не возвращать старый cron с `--probe`.
-- Не класть живой `blanc.url` в репозиторий. Шаблон — `blanc.url.example`.
+- Не класть живые `blanc.url`, `sirius.url` и прочие url-файлы в репозиторий. Шаблоны — `*.url.example`.
 
 Канал к OpenWrt, где нет SFTP: `ssh router 'cat > /tmp/file' < local`. Не `scp`, если на роутере нет `/usr/libexec/sftp-server`.
 
@@ -23,9 +23,8 @@
 
 1. OpenWrt, пакеты `podkop` и `python3`. Проверка: `python3 --version`, `/usr/bin/podkop` есть.
 2. Podkop в режиме proxy + urltest. Не выдумывай режим по имени: `uci get podkop.main.connection_type` и `uci get podkop.main.proxy_config_type`.
-3. В `urltest_proxy_links` уже есть хотя бы одна ссылка `HoneyHole · …` и одна `SiriusVPN · …`. Счётчик ниже, без печати URI. Иначе скрипт откажется (`в UCI нет HoneyHole` / `в UCI нет Sirius`).
-4. Пользователь дал URL подписки Blanc отдельно. В репозитории его нет.
-5. Для чужого роутера в скрипте поправлены `KEEP_CITIES` и `HH_FETCH_SERVERS`. Чужие адреса fetch не оставляй.
+3. Пользователь дал URL каждой подписки, которую надо качать. В репозитории их нет. Нет файла — этот провайдер не обновляется, старые ссылки остаются.
+4. Для чужого роутера не оставляй чужие `fetch_servers`. Свои адреса — ключ `fetch_servers` в `providers.json`, либо пустой список, если качать через любую живую ноду. Города Blanc при необходимости перекрой `keep_cities` у id `blanc`, Python не правь.
 
 Счётчик имён, печатает только числа:
 
@@ -50,7 +49,7 @@ print(n)
 PY
 ```
 
-Запускай это на роутере. Ожидание до первой синхронизации: `hh >= 1`, `sirius >= 1`. `blanc` может быть старым снимком.
+Запускай это на роутере. Числа до синхронизации — просто снимок. Ноль у провайдера без url-файла нормален: скрипт его не потребует. `other` — имена без известных префиксов, их скрипт тоже не стирает.
 
 ## Установка
 
@@ -62,7 +61,11 @@ ssh router 'cat > /usr/bin/podkop-blanc-sync' < podkop-blanc-sync.py
 ssh router 'chmod 755 /usr/bin/podkop-blanc-sync && python3 -m py_compile /usr/bin/podkop-blanc-sync'
 ```
 
-`blanc.url`: одна строка `https://…`, комментарии `#` можно. Mode 600, каталог 700. Скрипт откажется, если файл читает не только root.
+Каждый url-файл: одна строка `https://…`, комментарии `#` можно. Mode 600, каталог 700. Скрипт откажется, если файл читает не только root.
+
+Sirius — тот же порядок, путь `/etc/podkop-sub/sirius.url`. Отдельный cron не нужен.
+
+Новый провайдер, не Blanc и не Sirius: объект в `/etc/podkop-sub/providers.json` по [providers.example.json](providers.example.json), свой url-файл mode 600, затем `--check`. Поля фильтра смотри в README, секцию «Другой провайдер». `id` латиницей со строчной буквы, `prefix` — как имена должны начинаться в UCI. Пока не увидел в логе `--check` число `kept` не меньше `min_kept`, UCI не пиши.
 
 ```sh
 ssh router 'grep -q "^[^#]* /usr/bin/podkop-blanc-sync$" /etc/crontabs/root || echo "*/5 * * * * /usr/bin/podkop-blanc-sync" >> /etc/crontabs/root'
@@ -85,7 +88,7 @@ python3 -m unittest test_podkop_blanc_sync.py
 ssh router '/usr/bin/podkop-blanc-sync --check'; echo exit:$?
 ```
 
-Успех: код 0 и строка вида `hh=… other=… sirius=… extra=… dropped=…`. `extra` не меньше 5 (`MIN_EXTRA`). Если код 1, смотри `logread -e podkop-blanc-sync` и текст `отказ:` — там нет URI. Частые отказы: нет файла URL, mode не 600, HTTP не 200, после фильтра мало городов, нет HoneyHole или Sirius.
+Успех: код 0. Для Blanc строка `hh=… other=… sirius=… extra=… dropped=…`, `extra` не меньше 5, если `blanc.url` есть. Для остальных в логе `<id> kept=… dropped=…`, `kept` не меньше `min_kept`. Если кода 0 нет, смотри `logread -e podkop-blanc-sync` и текст `отказ:` — там нет URI. Частые отказы: нет файла URL, mode не 600, HTTP не 200, после фильтра мало узлов.
 
 После `--check` убедись, что UCI не менялся: снова счётчик имён и `uci changes` пустой.
 

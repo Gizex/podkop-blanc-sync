@@ -17,10 +17,13 @@ sing-box, заголовки те же. Если mixed тоже RST (селек�
 Потом селектор возвращается на тот конфиг, что был выбран. На urltest
 («авто») скрипт сам не переключает: иначе urltest берёт другую ноду.
 
-Дальше: Extra → только города из KEEP_CITIES, без Whitelist.
+Дальше Blanc Extra → только города из KEEP_CITIES, без Whitelist.
 xhttp и старое имя splithttp оставляем: их разбирает podkop 0.7.24
 вместе с podkop-engine. Обычный sing-box такой транспорт не понимает.
-с HoneyHole и Sirius → UCI и podkop reload, только если сменились адреса
+Sirius и любой другой провайдер из providers.json качаются так же,
+если на роутере лежит их url-файл. Ссылки, которые в этот заход не
+обновлялись (HoneyHole и прочие), остаются в UCI.
+В UCI и podkop reload — только если сменились адреса
 (uuid@host:port). sni и sid Blanc отдаёт новыми на каждый запрос, на адреса
 они не влияют и сами по себе reload не запускают. Исключение — внеочередной
 опрос: свежие sni/sid берутся, даже если адреса те же (не чаще раза в 30 минут).
@@ -132,6 +135,150 @@ class SyncError(Exception):
     """Отказ без записи UCI. Текст без URI и без URL подписки."""
 
 
+class Provider:
+    """Одна подписка. Секрет — в url_file, не здесь."""
+
+    def __init__(
+        self,
+        id: str,
+        prefix: str,
+        url_file: Path,
+        min_kept: int,
+        name_must_contain: str | None = None,
+        name_drop: tuple[str, ...] = (),
+        keep_cities: tuple[str, ...] | None = None,
+        transports: frozenset[str] = frozenset({"tcp"}),
+        tcp_security: frozenset[str] = frozenset({"tls", "reality"}),
+        xhttp_security: frozenset[str] = frozenset({"reality", "tls"}),
+        profile_file: Path = PROFILE_FILE,
+    ) -> None:
+        self.id = id
+        self.prefix = prefix
+        self.url_file = url_file
+        self.min_kept = min_kept
+        self.name_must_contain = name_must_contain or None
+        self.name_drop = name_drop
+        self.keep_cities = keep_cities
+        self.transports = transports
+        self.tcp_security = tcp_security
+        self.xhttp_security = xhttp_security
+        self.profile_file = profile_file
+
+
+PROVIDERS_FILE = Path("/etc/podkop-sub/providers.json")
+SIRIUS_URL = Path("/etc/podkop-sub/sirius.url")
+
+
+def blanc_provider() -> Provider:
+    return Provider(
+        id="blanc",
+        prefix="BlancVPN",
+        url_file=URL_FILE,
+        min_kept=MIN_EXTRA,
+        name_must_contain="extra",
+        name_drop=("whitelist",),
+        keep_cities=KEEP_CITIES,
+        transports=frozenset({"tcp", "xhttp", "splithttp"}),
+        tcp_security=frozenset({"reality"}),
+        xhttp_security=frozenset({"reality", "tls"}),
+        profile_file=PROFILE_FILE,
+    )
+
+
+def sirius_provider() -> Provider:
+    # Короткое «рф» режется как отдельное слово, не как кусок «серфинг».
+    return Provider(
+        id="sirius",
+        prefix="SiriusVPN",
+        url_file=SIRIUS_URL,
+        min_kept=1,
+        name_drop=("whitelist", "россия", "russia", "москва", "moscow", "рф"),
+        transports=frozenset({"tcp"}),
+        tcp_security=frozenset({"tls", "reality"}),
+        xhttp_security=frozenset({"reality", "tls"}),
+        profile_file=PROFILE_FILE,
+    )
+
+
+def read_providers_file() -> dict | None:
+    if not PROVIDERS_FILE.is_file():
+        return None
+    try:
+        data = json.loads(PROVIDERS_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SyncError("providers.json не читается") from exc
+    if not isinstance(data, dict):
+        raise SyncError("providers.json: нужен объект")
+    return data
+
+
+def _tuple_field(item: dict, key: str, fallback: tuple[str, ...] | None) -> tuple[str, ...] | None:
+    if key not in item:
+        return fallback
+    value = item[key]
+    if value in (None, []):
+        return None if key == "keep_cities" else ()
+    if not isinstance(value, list) or not all(isinstance(part, str) for part in value):
+        raise SyncError(f"providers.json: {key} должен быть списком строк")
+    return tuple(value)
+
+
+def load_providers() -> list[Provider]:
+    """Blanc и Sirius вшиты. providers.json дописывает провайдера или перекрывает поля."""
+    specs = {spec.id: spec for spec in (blanc_provider(), sirius_provider())}
+    order = ["blanc", "sirius"]
+    data = read_providers_file()
+    if not data:
+        return [specs[key] for key in order]
+    items = data.get("providers") or []
+    if not isinstance(items, list):
+        raise SyncError("providers.json: providers должен быть списком")
+    for item in items:
+        if not isinstance(item, dict) or not str(item.get("id") or "") or not str(item.get("prefix") or ""):
+            raise SyncError("providers.json: у провайдера нужны id и prefix")
+        pid = str(item["id"])
+        if not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", pid):
+            raise SyncError("providers.json: id латиницей, со строчной буквы")
+        base = specs.get(pid)
+        url_raw = item.get("url_file")
+        url_file = Path(str(url_raw)) if url_raw else (base.url_file if base else None)
+        if url_file is None:
+            raise SyncError("providers.json: нет url_file")
+        must = item["name_must_contain"] if "name_must_contain" in item else (base.name_must_contain if base else None)
+        spec = Provider(
+            id=pid,
+            prefix=str(item["prefix"]),
+            url_file=url_file,
+            min_kept=int(item.get("min_kept", base.min_kept if base else 1)),
+            name_must_contain=str(must) if must else None,
+            name_drop=_tuple_field(item, "name_drop", base.name_drop if base else ()) or (),
+            keep_cities=_tuple_field(item, "keep_cities", base.keep_cities if base else None),
+            transports=frozenset(_tuple_field(item, "transports", tuple(base.transports) if base else ("tcp",)) or ()),
+            tcp_security=frozenset(
+                _tuple_field(item, "tcp_security", tuple(base.tcp_security) if base else ("tls", "reality")) or ()
+            ),
+            xhttp_security=frozenset(
+                _tuple_field(item, "xhttp_security", tuple(base.xhttp_security) if base else ("reality", "tls")) or ()
+            ),
+            profile_file=Path(str(item["profile_file"])) if item.get("profile_file") else (base.profile_file if base else PROFILE_FILE),
+        )
+        if pid not in specs:
+            order.append(pid)
+        specs[pid] = spec
+    return [specs[key] for key in order]
+
+
+def load_fetch_servers() -> frozenset[str]:
+    """Через какие адреса качать подписку в первую очередь. Пустой список — любая живая нода."""
+    data = read_providers_file()
+    if not data or "fetch_servers" not in data:
+        return HH_FETCH_SERVERS
+    value = data["fetch_servers"]
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise SyncError("providers.json: fetch_servers должен быть списком строк")
+    return frozenset(value)
+
+
 def log(message: str) -> None:
     sys.stderr.write(message.rstrip() + "\n")
     try:
@@ -169,13 +316,29 @@ def endpoint_key(uri: str) -> str:
     return f"{hostport}|{sni}|{sid}"
 
 
-def with_prefix(uri: str) -> str:
+def titled(uri: str, spec: Provider) -> str:
     name = name_of(uri)
-    if name.startswith("BlancVPN"):
+    if name.startswith(spec.prefix):
         return uri
     base = uri.split("#", 1)[0]
-    titled = "BlancVPN · " + name if name else "BlancVPN · Extra"
-    return base + "#" + urllib.parse.quote(titled, safe="")
+    if name:
+        label = f"{spec.prefix} · {name}"
+    elif spec.id == "blanc":
+        label = "BlancVPN · Extra"
+    else:
+        label = spec.prefix
+    return base + "#" + urllib.parse.quote(label, safe="")
+
+
+def with_prefix(uri: str) -> str:
+    return titled(uri, blanc_provider())
+
+
+def name_dropped(low: str, token: str) -> bool:
+    needle = token.casefold()
+    if len(needle) <= 3:
+        return needle in re.split(r"[^\w]+", low, flags=re.UNICODE)
+    return needle in low
 
 
 def decode_subscription(raw: str) -> list[str]:
@@ -202,11 +365,12 @@ def decode_subscription(raw: str) -> list[str]:
     return uris
 
 
-def filter_extra(uris: list[str]) -> tuple[list[str], list[str]]:
+def filter_links(uris: list[str], spec: Provider) -> tuple[list[str], list[str]]:
     """Вернуть (оставить, причины отказа по имени). Причины без URI."""
     kept: list[str] = []
     dropped: list[str] = []
     seen: set[str] = set()
+    xhttp_ok = "xhttp" in spec.transports or "splithttp" in spec.transports
     for uri in uris:
         name = name_of(uri)
         low = name.lower()
@@ -215,17 +379,21 @@ def filter_extra(uris: list[str]) -> tuple[list[str], list[str]]:
         security = (query.get("security") or "").lower()
         xhttp = transport in {"xhttp", "splithttp"}
         reason = ""
-        if "whitelist" in low:
-            reason = "whitelist"
-        elif not xhttp and transport and transport != "tcp":
+        for token in spec.name_drop:
+            if name_dropped(low, token):
+                reason = token.casefold()
+                break
+        if not reason and xhttp and not xhttp_ok:
             reason = f"transport {transport}"
-        elif xhttp and security and security not in {"reality", "tls"}:
+        elif not reason and not xhttp and transport and transport not in spec.transports:
+            reason = f"transport {transport}"
+        elif not reason and xhttp and security and security not in spec.xhttp_security:
             reason = f"security {security}"
-        elif not xhttp and security and security != "reality":
+        elif not reason and not xhttp and security and security not in spec.tcp_security:
             reason = f"security {security}"
-        elif "extra" not in low:
-            reason = "не Extra"
-        elif not any(city in name for city in KEEP_CITIES):
+        elif not reason and spec.name_must_contain and spec.name_must_contain.casefold() not in low:
+            reason = "не Extra" if spec.name_must_contain.casefold() == "extra" else f"не {spec.name_must_contain}"
+        elif not reason and spec.keep_cities and not any(city in name for city in spec.keep_cities):
             reason = "не в списке"
         if reason:
             dropped.append(f"{reason}: {name or '(без имени)'}")
@@ -235,19 +403,45 @@ def filter_extra(uris: list[str]) -> tuple[list[str], list[str]]:
             dropped.append(f"дубль: {name}")
             continue
         seen.add(key)
-        kept.append(with_prefix(uri))
+        kept.append(titled(uri, spec))
     return kept, dropped
+
+
+def filter_extra(uris: list[str]) -> tuple[list[str], list[str]]:
+    return filter_links(uris, blanc_provider())
 
 
 def provider(uri: str) -> str:
     name = name_of(uri)
     if name.startswith("HoneyHole"):
         return "hh"
-    if name.startswith("SiriusVPN"):
-        return "sirius"
-    if name.startswith("BlancVPN"):
-        return "blanc"
+    for spec in sorted(load_providers(), key=lambda item: len(item.prefix), reverse=True):
+        if spec.prefix and name.startswith(spec.prefix):
+            return spec.id
     return "other"
+
+
+def merge_links(current: list[str], updates: dict[str, list[str]]) -> list[str]:
+    """Подменить только переданные id. Остальные ссылки остаются на своём месте."""
+    emitted: set[str] = set()
+    result: list[str] = []
+    for uri in current:
+        pid = provider(uri)
+        if pid in updates:
+            if pid not in emitted:
+                result.extend(updates[pid])
+                emitted.add(pid)
+            continue
+        result.append(uri)
+    for pid, links in updates.items():
+        if pid not in emitted:
+            result.extend(links)
+    return result
+
+
+def guard_links(current: list[str], nxt: list[str]) -> None:
+    if any(provider(uri) == "hh" for uri in current) and not any(provider(uri) == "hh" for uri in nxt):
+        raise SyncError("в списке пропал HoneyHole, UCI не трогаю")
 
 
 def split_current(uris: list[str]) -> tuple[list[str], list[str], list[str]]:
@@ -450,18 +644,18 @@ def host_of(uri: str) -> str:
     return host
 
 
-def probe_hosts(links: list[str]) -> tuple[int, int] | None:
-    """(живых адресов Blanc, всего). Один delay-запрос на host.
+def probe_hosts(links: list[str], only: str = "blanc") -> tuple[int, int] | None:
+    """(живых адресов провайдера, всего). Один delay-запрос на host.
 
     История urltest при простое устаревает и показывает мёртвое живым.
-    None — Clash API не отвечает: это не повод считать Blanc мёртвым.
+    None — Clash API не отвечает: это не повод считать провайдера мёртвым.
     """
     base = clash_base()
     if not base or not clash_proxies():
         return None
     first: dict[str, int] = {}
     for index, uri in enumerate(links, start=1):
-        if provider(uri) == "blanc":
+        if provider(uri) == only:
             first.setdefault(host_of(uri), index)
     if not first:
         return None
@@ -493,7 +687,7 @@ def choose_fetch_tag(proxies: dict, servers: dict[str, str]) -> str | None:
         delay = delay_of(node)
         if delay <= 0:
             continue
-        rank = 0 if servers.get(tag) in HH_FETCH_SERVERS else 1
+        rank = 0 if servers.get(tag) in load_fetch_servers() else 1
         key = (rank, delay, tag)
         if best_key is None or key < best_key:
             best_key = key
@@ -603,7 +797,11 @@ def retryable_fetch_error(exc: SyncError) -> bool:
     return "HTTP" not in text
 
 
-def fetch_subscription(url: str, profile: dict[str, str]) -> tuple[str, int | None]:
+def fetch_subscription(
+    url: str,
+    profile: dict[str, str],
+    profile_path: Path = PROFILE_FILE,
+) -> tuple[str, int | None]:
     # URL и hwid не логируем. urllib не светит их в argv, в отличие от wget.
     # Сначала напрямую, как телефон. Если WAN рвёт TLS или отдаёт 503 — через mixed.
     # Mixed выходит в селектор: если там мёртвая нода, берём живую и повторяем.
@@ -633,7 +831,7 @@ def fetch_subscription(url: str, profile: dict[str, str]) -> tuple[str, int | No
                 raw, interval_raw, provider_ua = fetch_once(url, profile, proxy=proxy)
         if not raw:
             raise SyncError("пустой ответ подписки")
-        remember_provider_ua(provider_ua)
+        remember_provider_ua(provider_ua, profile_path)
         interval: int | None = None
         if interval_raw and interval_raw.strip().isdigit():
             interval = int(interval_raw.strip())
@@ -643,21 +841,51 @@ def fetch_subscription(url: str, profile: dict[str, str]) -> tuple[str, int | No
             set_selector(previous)
 
 
-def read_schedule(path: Path = SCHEDULE_FILE) -> int | None:
+def _read_schedule_data(path: Path) -> dict:
     if not path.is_file():
-        return None
+        return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
-        return None
-    value = data.get("next_fetch")
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def read_schedule(path: Path = SCHEDULE_FILE) -> int | None:
+    value = _read_schedule_data(path).get("next_fetch")
     return int(value) if isinstance(value, int) else None
 
 
 def write_schedule(when: int, path: Path = SCHEDULE_FILE) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    data = _read_schedule_data(path)
+    data["next_fetch"] = when
     tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps({"next_fetch": when}) + "\n", encoding="utf-8")
+    tmp.write_text(json.dumps(data) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def read_provider_schedule(pid: str, path: Path = SCHEDULE_FILE) -> int | None:
+    providers = _read_schedule_data(path).get("providers")
+    if isinstance(providers, dict) and isinstance(providers.get(pid), int):
+        return int(providers[pid])
+    if pid == "blanc":
+        return read_schedule(path)
+    return None
+
+
+def write_provider_schedule(pid: str, when: int, path: Path = SCHEDULE_FILE) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = _read_schedule_data(path)
+    providers = data.get("providers")
+    if not isinstance(providers, dict):
+        providers = {}
+    providers[pid] = when
+    data["providers"] = providers
+    if pid == "blanc":
+        data["next_fetch"] = when
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data) + "\n", encoding="utf-8")
     os.replace(tmp, path)
 
 
@@ -690,20 +918,21 @@ def write_ts(path: Path, value: int | None = None) -> None:
     os.replace(tmp, path)
 
 
-def read_url() -> str:
-    if not URL_FILE.is_file():
-        raise SyncError(f"нет {URL_FILE}")
-    mode = URL_FILE.stat().st_mode & 0o777
+def read_url(path: Path | None = None) -> str:
+    path = URL_FILE if path is None else path
+    if not path.is_file():
+        raise SyncError(f"нет {path}")
+    mode = path.stat().st_mode & 0o777
     if mode & 0o077:
-        raise SyncError(f"{URL_FILE} доступен не только root, chmod 600")
+        raise SyncError(f"{path} доступен не только root, chmod 600")
     line = ""
-    for raw in URL_FILE.read_text(encoding="utf-8").splitlines():
+    for raw in path.read_text(encoding="utf-8").splitlines():
         stripped = raw.strip()
         if stripped and not stripped.startswith("#"):
             line = stripped
             break
     if not line.startswith("https://"):
-        raise SyncError("в blanc.url нет https-ссылки")
+        raise SyncError(f"в {path.name} нет https-ссылки")
     return line
 
 
@@ -828,15 +1057,20 @@ def write_state(
     _write_gauges(values)
 
 
-def build_next(current: list[str], extra: list[str]) -> tuple[list[str], list[str], list[str], list[str]]:
-    hh, other, sirius = split_current(current)
-    if not hh:
-        raise SyncError("в UCI нет HoneyHole, Blanc не подменяю")
-    if not sirius:
-        raise SyncError("в UCI нет Sirius, Blanc не подменяю")
+def build_next(
+    current: list[str],
+    extra: list[str],
+    more: dict[str, list[str]] | None = None,
+) -> tuple[list[str], list[str], list[str], list[str]]:
     if len(extra) < MIN_EXTRA:
         raise SyncError(f"Extra после фильтра {len(extra)} < {MIN_EXTRA}, UCI не трогаю")
-    return hh + other + extra + sirius, hh, other, sirius
+    updates = {"blanc": extra}
+    if more:
+        updates.update(more)
+    nxt = merge_links(current, updates)
+    guard_links(current, nxt)
+    hh, other, sirius = split_current(nxt)
+    return nxt, hh, other, sirius
 
 
 def summarize(extra: list[str], dropped: list[str], hh: int, other: int, sirius: int) -> str:
@@ -849,11 +1083,171 @@ def summarize(extra: list[str], dropped: list[str], hh: int, other: int, sirius:
     )
 
 
+class Fetched:
+    def __init__(
+        self,
+        spec: Provider,
+        links: list[str],
+        dropped: list[str],
+        repair: bool,
+        interval_h: int | None,
+    ) -> None:
+        self.spec = spec
+        self.links = links
+        self.dropped = dropped
+        self.repair = repair
+        self.interval_h = interval_h
+
+
+# Другие провайдеры, уже скачанные в этом тике. run_sync забирает их в ту же запись UCI.
+PENDING: list[Fetched] = []
+
+
+def other_specs() -> list[Provider]:
+    return [spec for spec in load_providers() if spec.id != "blanc" and spec.url_file.is_file()]
+
+
+def attempt_path(spec: Provider) -> Path:
+    return STATE_DIR / f"last_attempt_{spec.id}"
+
+
+def write_provider_metric(
+    spec: Provider,
+    *,
+    ok: bool,
+    changed: bool,
+    kept: int | None,
+    dropped: int | None,
+) -> None:
+    if spec.id == "blanc":
+        return
+    try:
+        TEXTFILE_DIR.mkdir(parents=True, exist_ok=True)
+        lines = [
+            f"podkop_{spec.id}_sync_ok {1 if ok else 0}",
+            f"podkop_{spec.id}_sync_changed {1 if changed else 0}",
+        ]
+        if kept is not None:
+            lines.append(f"podkop_{spec.id}_sync_extra_kept {kept}")
+        if dropped is not None:
+            lines.append(f"podkop_{spec.id}_sync_extra_dropped {dropped}")
+        path = TEXTFILE_DIR / f"podkop_{spec.id}_sync.prom"
+        tmp = path.with_suffix(".prom.tmp")
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        return
+
+
+def note_schedules(items: list[Fetched], *, check: bool, when: int | None = None) -> None:
+    if check:
+        return
+    now = int(time.time())
+    for item in items:
+        stamp = when if when is not None else plan_next(now, item.interval_h, failed=False)
+        write_provider_schedule(item.spec.id, stamp)
+
+
+def collect_others(check: bool, force: bool) -> list[Fetched]:
+    specs = other_specs()
+    if not specs:
+        return []
+    now = int(time.time())
+    links = read_uci_links()
+    found: list[Fetched] = []
+    for spec in specs:
+        snap = None if check else probe_hosts(links, spec.id)
+        repair = is_unhealthy(snap)
+        if not (check or force):
+            if repair:
+                if now - read_ts(attempt_path(spec)) < URGENT_GAP_S:
+                    continue
+            else:
+                due = read_provider_schedule(spec.id)
+                if due is not None and now < due:
+                    continue
+        try:
+            if not check:
+                write_ts(attempt_path(spec))
+            url = read_url(spec.url_file)
+            profile = load_profile(spec.profile_file)
+            body, interval_h = fetch_subscription(url, profile, spec.profile_file)
+            kept, dropped = filter_links(decode_subscription(body), spec)
+            if len(kept) < spec.min_kept:
+                raise SyncError(f"{spec.id} после фильтра {len(kept)} < {spec.min_kept}, UCI не трогаю")
+            found.append(Fetched(spec, kept, dropped, repair and not check, interval_h))
+        except SyncError as exc:
+            log(f"{spec.id}: отказ: {exc}")
+            if not check:
+                write_provider_schedule(spec.id, plan_next(now, None, failed=True))
+                write_provider_metric(spec, ok=False, changed=False, kept=None, dropped=None)
+    return found
+
+
+def apply_fetched(items: list[Fetched], *, check: bool) -> int:
+    """Записать провайдеров, которых Blanc в этот заход не забрал."""
+    if not items:
+        return 0
+    current = read_uci_links()
+    nxt = merge_links(current, {item.spec.id: item.links for item in items})
+    guard_links(current, nxt)
+    repair = any(item.repair for item in items)
+    same = True
+    for item in items:
+        old = [uri for uri in current if provider(uri) == item.spec.id]
+        if fingerprint(item.links) != fingerprint(old):
+            same = False
+        log(f"{item.spec.id} kept={len(item.links)} dropped={len(item.dropped)}")
+        write_provider_metric(
+            item.spec,
+            ok=True,
+            changed=False,
+            kept=len(item.links),
+            dropped=len(item.dropped),
+        )
+    if check or (same and not repair):
+        note_schedules(items, check=check)
+        log("check only" if check else "без reload")
+        return 0
+    since = int(time.time()) - read_ts(RELOAD_FILE)
+    gap = TOKEN_REFRESH_GAP_S if same else RELOAD_GAP_S
+    if since < gap:
+        note_schedules(items, check=False, when=int(time.time()) + gap - since)
+        log(f"reload был {since // 60} мин назад, жду")
+        return 0
+    write_uci(nxt)
+    write_ts(RELOAD_FILE)
+    try:
+        reload_podkop()
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        log("UCI уже новый, podkop reload не удался")
+        note_schedules(items, check=False)
+        return 1
+    for item in items:
+        write_provider_metric(
+            item.spec,
+            ok=True,
+            changed=True,
+            kept=len(item.links),
+            dropped=len(item.dropped),
+        )
+    note_schedules(items, check=False)
+    log("uci записан, podkop reload")
+    return 0
+
+
 def run_sync(check: bool, repair: bool, snap: tuple[int, int] | None) -> int:
-    """Скачать подписку и при необходимости обновить UCI.
+    """Скачать подписку Blanc и при необходимости обновить UCI.
 
     repair — Blanc не отвечает, нужны свежие sni/sid, даже если адреса те же.
+    PENDING, если он ещё не пуст, попадает в ту же запись, что и Blanc.
     """
+    global PENDING
+    if not URL_FILE.is_file():
+        if PENDING:
+            log("нет blanc.url, Blanc не трогаю")
+            return 0
+        raise SyncError(f"нет {URL_FILE}")
     url = read_url()
     profile = load_profile()
     # Имя снимаем до fetch: повтор через живую ноду временно двигает селектор.
@@ -868,10 +1262,20 @@ def run_sync(check: bool, repair: bool, snap: tuple[int, int] | None) -> int:
             write_schedule(plan_next(int(time.time()), None, failed=True))
         raise
     extra, dropped = filter_extra(decode_subscription(body))
-    nxt, hh, other, sirius = build_next(current, extra)
+    more_items = list(PENDING)
+    more = {item.spec.id: item.links for item in more_items}
+    if any(item.repair for item in more_items):
+        repair = True
+    nxt, hh, other, sirius = build_next(current, extra, more)
+    PENDING = []
     hosts_same = fingerprint(extra) == fingerprint(
         [uri for uri in current if provider(uri) == "blanc"]
     )
+    for item in more_items:
+        old = [uri for uri in current if provider(uri) == item.spec.id]
+        if fingerprint(item.links) != fingerprint(old):
+            hosts_same = False
+        log(f"{item.spec.id} kept={len(item.links)} dropped={len(item.dropped)}")
     nxt_fetch = plan_next(int(time.time()), interval_h, failed=False)
     if not check:
         write_schedule(nxt_fetch)
@@ -890,6 +1294,7 @@ def run_sync(check: bool, repair: bool, snap: tuple[int, int] | None) -> int:
 
     if check or (hosts_same and not repair):
         state(ok=True, changed=False)
+        note_schedules(more_items, check=check)
         log("check only" if check else "без reload")
         if not check:
             restore_selector(saved_name, current, after_reload=False)
@@ -898,6 +1303,7 @@ def run_sync(check: bool, repair: bool, snap: tuple[int, int] | None) -> int:
     since = int(time.time()) - read_ts(RELOAD_FILE)
     if since < gap:
         write_schedule(int(time.time()) + gap - since)
+        note_schedules(more_items, check=False, when=int(time.time()) + gap - since)
         state(ok=True, changed=False)
         log(f"reload был {since // 60} мин назад, жду")
         restore_selector(saved_name, current, after_reload=False)
@@ -908,10 +1314,12 @@ def run_sync(check: bool, repair: bool, snap: tuple[int, int] | None) -> int:
         reload_podkop()
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         log("UCI уже новый, podkop reload не удался")
+        note_schedules(more_items, check=False)
         state(ok=False, changed=True)
         restore_selector(saved_name, current, after_reload=False)
         return 1
     state(ok=True, changed=True)
+    note_schedules(more_items, check=False)
     log("uci записан, podkop reload")
     restore_selector(saved_name, nxt, after_reload=True)
     return 0
@@ -921,8 +1329,10 @@ def is_unhealthy(snap: tuple[int, int] | None) -> bool:
     return snap is not None and snap[0] * 2 < snap[1]
 
 
-def tick(check: bool, force: bool) -> int:
-    """Каждые 5 минут: снять живость Blanc, затем решить, пора ли в подписку."""
+def tick_blanc(check: bool, force: bool) -> int:
+    """Живость Blanc и решение, пора ли в его подписку. Без файла URL Blanc пропускается."""
+    if not URL_FILE.is_file():
+        return 0
     now = int(time.time())
     snap = probe_hosts(read_uci_links())
     if snap is not None and not check:
@@ -938,6 +1348,22 @@ def tick(check: bool, force: bool) -> int:
             if due is not None and now < due:
                 return 0
     return run_sync(check=check, repair=repair and not check, snap=snap)
+
+
+def tick(check: bool, force: bool) -> int:
+    """Каждые 5 минут: Blanc и остальные подписки, у которых есть url-файл."""
+    global PENDING
+    PENDING = collect_others(check, force)
+    try:
+        return tick_blanc(check, force)
+    finally:
+        leftover = PENDING
+        PENDING = []
+        if leftover:
+            try:
+                apply_fetched(leftover, check=check)
+            except SyncError as exc:
+                log(f"отказ: {exc}")
 
 
 def run_probe() -> int:

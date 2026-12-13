@@ -1,0 +1,6 @@
+# Одна строка https, без кавычек. Комментарии и пустые строки пропускаются.
+# Положить на роутер: /etc/podkop-sub/sirius.url
+# chmod 600 /etc/podkop-sub/sirius.url
+# В git только этот пример. Живой URL сюда не копировать.
+# Нет файла — ссылки SiriusVPN в UCI не трогаются.
+https://example.invalid/s/TOKEN
