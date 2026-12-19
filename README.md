@@ -108,7 +108,7 @@ ssh router '/usr/bin/podkop-blanc-sync --check'
 | Флаг | Эффект |
 | --- | --- |
 | без флагов | тик cron: проба, и в подписку только если пора |
-| `--check` | скачать и сравнить, UCI, reload и расписание не трогать |
+| `--check` | скачать и сравнить, UCI, reload, метрики и расписание не трогать |
 | `--force` | опросить сейчас, не ждать расписания; может reload |
 | `--probe` | только живость адресов в метрику |
 | `--self-test FILE` | фильтр по локальному файлу подписки, без сети и UCI |
@@ -134,3 +134,5 @@ python3 -m unittest test_podkop_blanc_sync.py
 - `podkop_blanc_sync_next_fetch_unixtime` — когда скрипт пойдёт в подписку Blanc снова
 
 У остальных провайдеров свой файл `/var/lib/node_exporter/podkop_<id>_sync.prom` с `ok`, `changed`, `extra_kept`, `extra_dropped`. Расписание каждого лежит в `/var/lib/podkop-sub/schedule.json` в объекте `providers`, ключ Blanc по-прежнему `next_fetch`.
+
+После успешной записи UCI маркер `pending_reload` сохраняется до успешного reload. При ошибке следующий обычный тик повторяет reload спустя минимум 10 минут, даже если список подписок уже совпадает. При `--check` повтор не выполняется.

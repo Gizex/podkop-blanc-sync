@@ -10,6 +10,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 import urllib.parse
@@ -360,6 +361,48 @@ class OtherProvidersTest(unittest.TestCase):
             sync.write_schedule(10, path)
             self.assertEqual(sync.read_schedule(path), 10)
             self.assertEqual(sync.read_provider_schedule("sirius", path), 50)
+
+
+class ReloadRecoveryTest(unittest.TestCase):
+    def test_reload_interruption_keeps_marker_and_retry_skips_fetch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pending = root / "pending_reload"
+            with (
+                mock.patch.object(sync, "STATE_DIR", root),
+                mock.patch.object(sync, "PENDING_RELOAD_FILE", pending),
+                mock.patch.object(sync, "RELOAD_FILE", root / "last_reload"),
+                mock.patch.object(sync, "write_uci"),
+                mock.patch.object(sync, "reload_podkop", side_effect=subprocess.CalledProcessError(1, "reload")) as reload,
+                mock.patch.object(sync, "collect_others", return_value=[]) as fetch,
+                mock.patch.object(sync, "tick_blanc", return_value=0),
+                mock.patch.object(sync, "read_uci_links", return_value=[]),
+                mock.patch.object(sync, "clash_proxies", return_value={}),
+                mock.patch.object(sync, "restore_selector"),
+            ):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    sync.apply_uci_and_reload([])
+                self.assertTrue(pending.exists())
+                self.assertEqual(sync.tick(False, False), 1)
+                fetch.assert_not_called()
+                reload.assert_called_once()
+                # Check does not retry or clear pending.
+                self.assertEqual(sync.tick(True, False), 0)
+                self.assertTrue(pending.exists())
+                reload.assert_called_once()
+                sync.write_ts(root / "last_reload", 0)
+                reload.side_effect = None
+                self.assertEqual(sync.tick(False, False), 0)
+                self.assertFalse(pending.exists())
+                self.assertEqual(reload.call_count, 2)
+
+    def test_other_provider_failure_returns_nonzero(self) -> None:
+        with (
+            mock.patch.object(sync, "collect_others", return_value=[object()]),
+            mock.patch.object(sync, "tick_blanc", return_value=0),
+            mock.patch.object(sync, "apply_fetched", return_value=1),
+        ):
+            self.assertEqual(sync.tick(True, False), 1)
 
 
 if __name__ == "__main__":

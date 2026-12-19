@@ -1,6 +1,7 @@
 __pycache__/
 *.py[cod]
 .venv/
-blanc.url
+*.url
+providers.json
 client.json
 *.log
