@@ -103,6 +103,7 @@ PROBE_URL = "https://www.gstatic.com/generate_204"
 PROBE_TIMEOUT_MS = 4000
 ATTEMPT_FILE = STATE_DIR / "last_attempt"
 RELOAD_FILE = STATE_DIR / "last_reload"
+PENDING_RELOAD_FILE = STATE_DIR / "pending_reload"
 HWID_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 SELECTOR_TAG = "main-out"
 URLTEST_TAG = "main-urltest-out"
@@ -975,6 +976,19 @@ def reload_podkop() -> None:
     )
 
 
+def apply_uci_and_reload(links: list[str]) -> None:
+    # Marker precedes UCI commit so a crash between commit and reload is recoverable.
+    write_ts(PENDING_RELOAD_FILE)
+    write_uci(links)
+    retry_reload()
+
+
+def retry_reload() -> None:
+    write_ts(RELOAD_FILE)
+    reload_podkop()
+    PENDING_RELOAD_FILE.unlink()
+
+
 GAUGE_ORDER = (
     "podkop_blanc_sync_ok",
     "podkop_blanc_sync_changed",
@@ -1198,13 +1212,14 @@ def apply_fetched(items: list[Fetched], *, check: bool) -> int:
         if fingerprint(item.links) != fingerprint(old):
             same = False
         log(f"{item.spec.id} kept={len(item.links)} dropped={len(item.dropped)}")
-        write_provider_metric(
-            item.spec,
-            ok=True,
-            changed=False,
-            kept=len(item.links),
-            dropped=len(item.dropped),
-        )
+        if not check:
+            write_provider_metric(
+                item.spec,
+                ok=True,
+                changed=False,
+                kept=len(item.links),
+                dropped=len(item.dropped),
+            )
     if check or (same and not repair):
         note_schedules(items, check=check)
         log("check only" if check else "без reload")
@@ -1215,10 +1230,8 @@ def apply_fetched(items: list[Fetched], *, check: bool) -> int:
         note_schedules(items, check=False, when=int(time.time()) + gap - since)
         log(f"reload был {since // 60} мин назад, жду")
         return 0
-    write_uci(nxt)
-    write_ts(RELOAD_FILE)
     try:
-        reload_podkop()
+        apply_uci_and_reload(nxt)
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         log("UCI уже новый, podkop reload не удался")
         note_schedules(items, check=False)
@@ -1293,7 +1306,8 @@ def run_sync(check: bool, repair: bool, snap: tuple[int, int] | None) -> int:
         )
 
     if check or (hosts_same and not repair):
-        state(ok=True, changed=False)
+        if not check:
+            state(ok=True, changed=False)
         note_schedules(more_items, check=check)
         log("check only" if check else "без reload")
         if not check:
@@ -1308,10 +1322,8 @@ def run_sync(check: bool, repair: bool, snap: tuple[int, int] | None) -> int:
         log(f"reload был {since // 60} мин назад, жду")
         restore_selector(saved_name, current, after_reload=False)
         return 0
-    write_uci(nxt)
-    write_ts(RELOAD_FILE)
     try:
-        reload_podkop()
+        apply_uci_and_reload(nxt)
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         log("UCI уже новый, podkop reload не удался")
         note_schedules(more_items, check=False)
@@ -1353,17 +1365,31 @@ def tick_blanc(check: bool, force: bool) -> int:
 def tick(check: bool, force: bool) -> int:
     """Каждые 5 минут: Blanc и остальные подписки, у которых есть url-файл."""
     global PENDING
+    if not check and PENDING_RELOAD_FILE.exists():
+        if int(time.time()) - read_ts(RELOAD_FILE) < RELOAD_GAP_S:
+            return 1
+        try:
+            links = read_uci_links()
+            saved_name = name_for_tag(selector_now(clash_proxies()), links)
+            retry_reload()
+            restore_selector(saved_name, links, after_reload=True)
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            log("отложенный podkop reload не удался")
+            return 1
     PENDING = collect_others(check, force)
+    other_rc = 0
     try:
-        return tick_blanc(check, force)
+        blanc_rc = tick_blanc(check, force)
     finally:
         leftover = PENDING
         PENDING = []
         if leftover:
             try:
-                apply_fetched(leftover, check=check)
+                other_rc = apply_fetched(leftover, check=check)
             except SyncError as exc:
                 log(f"отказ: {exc}")
+                other_rc = 1
+    return blanc_rc or other_rc
 
 
 def run_probe() -> int:
@@ -1426,7 +1452,8 @@ def main(argv: list[str]) -> int:
             return tick(check=args.check, force=args.force)
         except SyncError as exc:
             log(f"отказ: {exc}")
-            write_state(ok=False, changed=False)
+            if not args.check:
+                write_state(ok=False, changed=False)
             return 1
 
 
