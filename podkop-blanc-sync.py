@@ -585,19 +585,27 @@ def probe_hosts(links: list[str], only: str = "blanc", spec: Provider | None = N
     if not first:
         return None
     section = spec.section if spec else "main"
+    tags = [f"{section}-{index}-out" for index in first.values()]
+    delays = probe_delays(base, tags)
+    return sum(delay > 0 for delay in delays.values()), len(tags)
+
+
+def probe_delays(base: str, tags: list[str]) -> dict[str, int]:
+    """Run the same HTTPS check for manual entries and subscription nodes."""
+    if not tags:
+        return {}
     query = urllib.parse.urlencode({"timeout": PROBE_TIMEOUT_MS, "url": PROBE_URL})
 
-    def alive(index: int) -> bool:
-        request = urllib.request.Request(f"{base}/proxies/{section}-{index}-out/delay?{query}")
+    def measure(tag: str) -> int:
+        request = urllib.request.Request(f"{base}/proxies/{urllib.parse.quote(tag, safe='')}/delay?{query}")
         try:
             with urllib.request.urlopen(request, timeout=PROBE_TIMEOUT_MS / 1000 + 2) as response:
-                return int(json.loads(response.read().decode("utf-8")).get("delay") or 0) > 0
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
-            return False
+                return max(0, int(json.load(response).get("delay") or 0))
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError, TypeError):
+            return 0
 
-    with ThreadPoolExecutor(max_workers=min(8, len(first))) as pool:
-        results = list(pool.map(alive, first.values()))
-    return sum(results), len(results)
+    with ThreadPoolExecutor(max_workers=min(8, len(tags))) as pool:
+        return dict(zip(tags, pool.map(measure, tags)))
 
 
 def choose_fetch_tag(proxies: dict, servers: dict[str, str], preferred: tuple[str, ...] = ()) -> str | None:

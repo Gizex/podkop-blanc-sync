@@ -8,8 +8,8 @@ if [ "$#" -gt 0 ]; then shift; fi
 
 if [ "$action" = install ]; then
     [ "$(id -u)" = 0 ] || { echo "Run as root on OpenWrt" >&2; exit 1; }
-    [ -x /usr/bin/podkop ] && [ -d /www/luci-static/resources/view ] || {
-        echo "Install Podkop and LuCI first" >&2
+    [ -d /www/luci-static/resources/view ] || {
+        echo "Install LuCI first" >&2
         exit 1
     }
     if ! /usr/bin/env python3 -c 'import ssl, fcntl, secrets, urllib.request, concurrent.futures' 2>/dev/null; then
@@ -28,7 +28,10 @@ if [ "$action" = install ]; then
         ref=${PODKOP_REF:-main}
         case "$ref" in
             main) path=heads/main ;;
-            v[0-9]*) path=tags/$ref ;;
+            v[0-9]*)
+                printf '%s\n' "$ref" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || exit 1
+                path=tags/$ref
+                ;;
             *) echo "Expected main or a version tag" >&2; exit 1 ;;
         esac
         wget -O "$tmp/source.tar.gz" "https://codeload.github.com/Gizex/podkop-blanc-sync/tar.gz/refs/$path"
@@ -40,6 +43,9 @@ if [ "$action" = install ]; then
             echo "Installer not found in source archive" >&2
             exit 1
         }
+        if [ "$ref" != main ] && [ -f "$source_dir/VERSION" ]; then
+            printf '%s\n' "$ref" > "$source_dir/VERSION"
+        fi
     fi
 fi
 

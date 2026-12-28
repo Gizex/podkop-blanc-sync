@@ -1,13 +1,13 @@
 {
 	"luci-app-podkop-subscriptions": {
-		"description": "Manage Podkop subscriptions",
+		"description": "Manage Perekop subscriptions and routing rules",
 		"read": {
 			"ubus": { "podkop.subscriptions": [ "status" ] }
 		},
 		"write": {
 			"ubus": {
 				"podkop.subscriptions": [
-					"select", "save", "remove", "preview", "apply", "probe", "rollback", "import_config"
+					"check_update", "update", "routes", "select", "save", "remove", "preview", "apply", "probe", "rollback", "import_config"
 				]
 			}
 		}

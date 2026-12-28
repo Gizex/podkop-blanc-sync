@@ -20,7 +20,7 @@ function configOf(source) {
 }
 
 const calls = {};
-for (const method of ['status', 'select', 'preview', 'save', 'remove', 'apply', 'probe', 'rollback', 'import_config'])
+for (const method of ['status', 'check_update', 'update', 'routes', 'select', 'preview', 'save', 'remove', 'apply', 'probe', 'rollback', 'import_config'])
 	calls[method] = rpc.declare({
 		object: 'podkop.subscriptions',
 		method: method,
@@ -34,6 +34,25 @@ async function request(method, payload = {}) {
 	if (!response.ok)
 		throw new Error(response.message || t('Ошибка запроса к роутеру', 'Router request failed'));
 	return response;
+}
+
+async function waitForJob() {
+	const end = Date.now() + 150000;
+	do {
+		await new Promise(resolve => setTimeout(resolve, 1500));
+		let data;
+		try {
+			data = await request('status');
+		} catch (error) {
+			// Podkop reload can briefly interrupt the status request.
+			if (Date.now() >= end)
+				throw error;
+			continue;
+		}
+		if (!data.busy)
+			return data;
+	} while (Date.now() < end);
+	throw new Error(t('Операция затянулась. Проверьте журнал.', 'Operation timed out. Check history.'));
 }
 
 // Use text nodes for all provider-supplied names, status messages and log entries.
@@ -68,7 +87,13 @@ function bytes(value) {
 }
 
 function metric(label, value) {
-	return el('div', 'ps-metric', el('small', '', label), el('strong', '', value));
+	return el('div', 'ps-metric', el('small', '', label), el('strong', '', value ?? '—'));
+}
+
+function latency(ms) {
+	if (!(ms > 0))
+		return el('span', 'ps-muted', t('Нет данных', 'No data'));
+	return el('b', ms < 150 ? 'ps-online' : ms < 300 ? 'ps-warning' : 'ps-error', ms + t(' мс', ' ms'));
 }
 
 function usageDetails(usage) {
@@ -92,6 +117,16 @@ function describe(message) {
 		.replace(', минимум', ', minimum')
 		.replace('не в списке', 'City not listed')
 		.replace('дубль', 'Duplicate');
+}
+
+function updateError(error) {
+	if (error === 'rollback')
+		return t('Не удалось подтвердить откат Perekop. Проверьте установку по SSH.',
+			'Could not verify the Perekop rollback. Check the installation over SSH.');
+	if (error === 'install')
+		return t('Обновление Perekop не установлено. Проверьте релиз и свободное место.',
+			'Perekop update failed. Check the release and available space.');
+	return t('Не удалось проверить релиз Perekop на GitHub.', 'Could not check the Perekop release on GitHub.');
 }
 
 function download(subscriptions) {
@@ -142,7 +177,7 @@ function showServers(result, excluded, onChange) {
 	const nodes = result.servers || [];
 	if (!nodes.length)
 		return box;
-	const rows = el('div', 'ps-nodes');
+	const rows = el('div', 'ps-grid ps-nodes');
 	const search = input('search', '', { placeholder: t('Поиск сервера', 'Find a server') });
 	search.setAttribute('aria-label', search.placeholder);
 	search.addEventListener('input', () => {
@@ -169,9 +204,9 @@ function showServers(result, excluded, onChange) {
 			});
 		}
 		const detail = [server.transport, server.security].filter(Boolean).join(' / ');
-		rows.append(el('label', 'ps-node', check,
-			el('span', '', name, el('small', '', allowed ? detail : describe(server.reason) || t('Фильтр', 'Filtered'))),
-			el('span', '', server.delay > 0 ? server.delay + t(' мс', ' ms') : '—')));
+		rows.append(el('label', 'ps-tile', el('strong', '', check, ' ', name),
+			el('div', 'ps-foot', el('span', '', allowed ? detail : describe(server.reason) || t('Фильтр', 'Filtered')),
+				server.delay > 0 ? latency(server.delay) : null)));
 	}
 	box.append(search, rows);
 	return box;
@@ -197,13 +232,18 @@ return view.extend({
 		css.href = L.resource('podkop-subscriptions.css');
 		this.root.prepend(css);
 		this.writable = L.hasViewPermission();
+		this.page = 'servers';
 		this.overview();
 		poll.add(async () => {
-			if (!this.root.isConnected || this.loading || this.editor)
+			if (!this.root.isConnected || this.loading || this.editor || this.dirty || (this.page === 'routes' && !this.data.busy))
 				return;
 			try {
+				const previous = this.data;
 				const data = await request('status');
-				if (!this.loading && !this.editor && JSON.stringify(data) !== JSON.stringify(this.data)) {
+				if (previous !== this.data || (this.page === 'routes' && !previous.busy))
+					return;
+				if (!this.loading && !this.editor && !this.dirty && (this.page === 'diagnostics' ||
+					JSON.stringify({ ...data, diagnostics: null }) !== JSON.stringify({ ...previous, diagnostics: null }))) {
 					this.data = data;
 					this.overview();
 				}
@@ -225,7 +265,7 @@ return view.extend({
 		this.loading = true;
 		this.content.inert = true;
 		this.root.setAttribute('aria-busy', 'true');
-		this.notify(t('Запрос к роутеру…', 'Contacting router…'));
+		this.notify('');
 		try {
 			await action();
 		} catch (err) {
@@ -247,6 +287,13 @@ return view.extend({
 			return;
 		this.run(async () => {
 			const reply = await request(method, payload);
+			if (method === 'probe') {
+				this.notify(t('Проверяю DNS и HTTPS…', 'Checking DNS and HTTPS…'));
+				this.data = await waitForJob();
+				this.overview();
+				this.notify(this.data.events?.[0]?.message || '', this.data.overview?.dns === false);
+				return;
+			}
 			await this.refresh();
 			this.notify(reply.message || t('Запрос принят', 'Request accepted'));
 		});
@@ -286,26 +333,67 @@ return view.extend({
 
 	serverList(group) {
 		const current = group.servers.find(node => node.active);
-		const summary = t('Серверы', 'Servers') + ' · ' + group.servers.length;
-		const list = el('details', 'ps-group', el('summary', '', summary,
-			current ? el('small', 'ps-online', (group.auto ? t('Авто', 'Auto') : t('Выбран', 'Selected')) + ' · ' + current.name) : null));
-		list.dataset.group = JSON.stringify([group.section, group.prefix]);
-		list.open = this.openGroups?.has(list.dataset.group) || false;
-		const choose = (tag, key) => this.execute('select', {section: group.section, tag, key});
+		const known = group.servers.filter(node => node.delay > 0).length;
+		const title = group.prefix || t('Другие серверы', 'Other servers');
+		const grid = el('div', 'ps-grid');
+		const header = el('div', 'ps-line',
+			el('h3', '', title, this.data.sections.length > 1 ? ' · ' + group.section : ''),
+			el('small', '', t('Ответили ', 'Responding ') + known + ' / ' + group.servers.length));
 		for (const node of group.servers) {
-			const delay = node.delay > 0 ? node.delay + t(' мс', ' ms') : '—';
-			const name = el('span', node.active ? 'ps-online' : '', node.name);
-			const control = this.writable && node.tag && (!node.active || group.auto)
-				? button(t('Выбрать', 'Select'), () => choose(node.tag, node.key))
-				: node.active ? '✓' : null;
-			list.append(el('div', 'ps-line', name, el('span', '', delay, ' ', control)));
+			const selectable = this.writable && node.tag && (!node.active || group.auto);
+			const tile = el(selectable ? 'button' : 'div', 'ps-tile' + (node.active ? ' ps-selected' : ''),
+				el('strong', '', node.name),
+				el('div', 'ps-foot', el('span', '', node.active ? t('✓ Выбран', '✓ Selected') : node.transport),
+					latency(node.delay)));
+			if (selectable) {
+				tile.type = 'button';
+				tile.title = node.active ? t('Закрепить вручную', 'Pin manually') : t('Выбрать сервер', 'Select server');
+				tile.onclick = () => this.execute('select', {
+					section: group.section, tag: node.tag, key: node.key
+				});
+			}
+			grid.append(tile);
 		}
-		if (current && !group.auto && this.writable)
-			list.append(button(t('Вернуть автовыбор', 'Return to auto'), () => choose(group.section + '-urltest-out')));
-		return list;
+		if (current && !group.auto && this.writable && group.section !== this.data.overview?.section)
+			header.append(this.autoButton(group.section));
+		return el('section', 'ps-group', header, grid);
 	},
 
-	card(item, group) {
+	autoButton(section) {
+		return button(t('Вернуть автовыбор', 'Return to auto'), () => this.execute('select', {
+			section, tag: section + '-urltest-out'
+		}), 'cbi-button-apply');
+	},
+
+	servers() {
+		const { groups = [], overview, subscriptions } = this.data;
+		const box = el('div');
+		if (groups.length) {
+			const bar = el('div', 'ps-line ps-active');
+			if (overview?.active)
+				bar.append(el('div', '', el('small', '', overview.auto ? t('Автовыбор · URLTest', 'Automatic · URLTest') :
+					t('Ручной выбор', 'Manual selection')), el('strong', '', overview.active), ' ', latency(overview.delay)));
+			if (this.writable)
+				bar.append(el('div', 'ps-actions',
+					overview?.active && !overview.auto ? this.autoButton(overview.section) : null, this.probeButton()));
+			box.append(bar, ...groups.map(group => this.serverList(group)));
+		} else {
+			box.append(el('p', '', t('В URLTest пока нет серверов. Проверьте подписки.', 'No URLTest servers yet. Check subscriptions.')));
+		}
+		if (this.writable && !subscriptions.length)
+			box.append(this.addButton());
+		return box;
+	},
+
+	addButton() {
+		return button(t('Добавить подписку', 'Add subscription'), () => this.edit(), 'cbi-button-add');
+	},
+
+	probeButton() {
+		return button(t('Проверить доступность', 'Check availability'), () => this.execute('probe', {}));
+	},
+
+	card(item) {
 		const status = item.status || {};
 		const badge = !item.has_url ? t('Нужен URL', 'URL required') :
 			!item.enabled ? t('Выключено', 'Disabled') :
@@ -314,47 +402,190 @@ return view.extend({
 		const active = item.enabled && item.has_url;
 		const label = active && status.ok === false ? 'ps-error' : active && status.ok ? 'ps-online' : '';
 		const count = status.total == null ? '—' : (status.alive ?? '—') + ' / ' + status.total;
+		const group = this.data.groups?.find(g => g.subscription === item.id);
 		const card = el('section', 'cbi-section ps-card',
 			el('div', 'ps-line', el('h3', '', item.prefix), el('strong', label, badge)),
 			el('small', '', item.id + ' · Podkop / ' + item.section),
 			el('div', 'ps-metrics',
-				metric(t('Доступно адресов', 'Hosts online'), count),
+				metric(t('Серверы в URLTest', 'URLTest servers'), group?.servers.length ?? 0),
+				metric(t('Доступно уникальных адресов', 'Unique hosts online'), count),
 				metric(t('Последняя проверка', 'Last check'), dateTime(status.time)),
 				metric(t('Следующая проверка подписки', 'Next fetch'), active ? dateTime(status.next_fetch) : '—')),
 			usageDetails(status.usage),
 			status.message ? el('p', status.ok === false ? 'ps-error' : '', describe(status.message)) : null);
-		if (group)
-			card.append(this.serverList(group));
 		if (this.writable) {
 			const actions = el('div', 'ps-actions',
 				button(t('Настроить', 'Configure'), () => this.edit(item)),
-				item.has_url ? button(t('Проверить подписку', 'Preview subscription'), () => this.edit(item, true)) : null,
+				item.has_url ? button(t('Проверить', 'Preview'), () => this.edit(item, true)) : null,
 				active && !this.data.single?.includes(item.section) ? button(t('Обновить', 'Update'), () => this.apply(item.id), 'cbi-button-apply') : null);
 			card.append(actions);
 		}
 		return card;
 	},
 
-	overview() {
-		this.editor = false;
-		const { subscriptions, events, busy, groups = [] } = this.data;
-		this.openGroups = new Set(Array.from(this.content.querySelectorAll('.ps-group[open]'), node => node.dataset.group));
-		const add = button(t('Добавить подписку', 'Add subscription'), () => this.edit(), 'cbi-button-add');
-		const title = el('div', 'ps-line', el('h2', '', t('Серверы и подписки Podkop', 'Podkop servers and subscriptions')),
-			this.writable ? add : null);
-		const body = el('div', 'ps-list', ...subscriptions.map(item =>
-			this.card(item, groups.find(group => group.subscription === item.id))));
-		for (const group of groups.filter(group => !group.subscription))
-			body.append(el('section', 'cbi-section ps-card',
-				el('div', 'ps-line', el('h3', '', group.prefix || t('Другие серверы', 'Other servers')),
-					el('strong', '', t('Вручную', 'Manual'))),
-				el('small', '', 'Podkop / ' + group.section), this.serverList(group)));
-		if (!body.childElementCount)
-			body.append(el('p', '', t('Добавьте ссылку на подписку VLESS.', 'Add a VLESS subscription URL.')));
-		const tools = el('div', 'ps-actions');
-		if (this.writable && subscriptions.some(item => item.enabled && item.has_url))
-			tools.append(button(t('Проверить адреса подписок', 'Check subscription hosts'), () => this.execute('probe', {})),
-				button(t('Обновить подписки', 'Update subscriptions'), () => this.apply(), 'cbi-button-apply'));
+	subscriptions() {
+		const { subscriptions } = this.data;
+		const actions = el('div', 'ps-line', this.writable ? this.addButton() : null);
+		if (this.writable && subscriptions.some(item => item.enabled && item.has_url && !this.data.single?.includes(item.section)))
+			actions.append(button(t('Обновить подписки', 'Update subscriptions'), () => this.apply(), 'cbi-button-apply'));
+		return el('div', '', actions, el('div', 'ps-list', ...subscriptions.map(item => this.card(item))));
+	},
+
+	routes() {
+		const routes = this.data.routes;
+		if (!routes?.available)
+			return el('p', '', routes?.message || t('Правила для main недоступны.', 'Rules for main are unavailable.'));
+		const form = el('form', 'ps-routes');
+		const services = el('div', 'ps-services');
+		const regions = el('div', 'ps-regions');
+		const choices = routes.services.map(item => {
+			const check = input('checkbox', item.id, { checked: item.enabled, disabled: !this.writable });
+			const label = el('label', 'ps-enable', check, item.label);
+			(item.regional ? regions : services).append(label);
+			return { item, check };
+		});
+		const domains = el('textarea');
+		domains.rows = 18;
+		domains.spellcheck = false;
+		domains.placeholder = '// ' + t('Работа', 'Work') + '\nexample.org';
+		domains.value = routes.domain_text ?? routes.domains.join('\n');
+		domains.readOnly = !this.writable;
+		const count = el('small');
+		const hint = el('small');
+		const selected = () => choices.filter(x => x.check.checked).map(x => x.item);
+		const sync = () => {
+			const region = selected().find(item => item.regional);
+			const inside = region?.id === 'russia_inside';
+			for (const { item, check } of choices) {
+				const conflict = item.regional ? region : inside && !item.with_russia_inside;
+				check.disabled = !this.writable || (!check.checked && !!conflict);
+			}
+			hint.textContent = inside ? t('Серые сервисы уже входят в Russia Inside.', 'Dimmed services are included in Russia Inside.') : '';
+			const tokens = domains.value.split('\n').flatMap(line => line.split('//')[0].split(/[ ,]+/)).filter(Boolean);
+			count.textContent = t('Доменов — ', 'Domains — ') + tokens.length;
+		};
+		sync();
+		const title = t('Свои домены', 'Custom domains');
+		domains.setAttribute('aria-label', title);
+		form.append(el('div', 'ps-list',
+			el('section', 'cbi-section ps-panel',
+				el('h3', '', t('Через VPN · main', 'Via VPN · main')),
+				el('small', '', t('Можно выбрать один регион. Чтобы сменить его, снимите галочку.', 'Choose at most one region. Uncheck it to switch.')),
+				regions, el('h4', '', t('Сервисы', 'Services')), hint, services),
+			el('section', 'cbi-section ps-panel ps-domains',
+				el('div', 'ps-line', el('h3', '', title), count),
+				el('small', '', t('Пишите без https://. Всё после // до конца строки — комментарий.',
+					'Omit https://. Use // for comments until the end of the line.')),
+				domains)));
+		form.onsubmit = event => event.preventDefault();
+		if (this.writable) {
+			const apply = button(t('Применить', 'Apply'), () => {
+				const enabled = selected();
+				const payload = {
+					services: enabled.map(item => item.id),
+					domain_text: domains.value,
+					revision: routes.revision
+				};
+				if (enabled.filter(item => item.regional).length > 1)
+					return this.notify(t('Выберите один регион.', 'Choose one region.'), true);
+				if (payload.services.includes('russia_inside')) {
+					const conflicts = enabled.filter(item => !item.with_russia_inside);
+					if (conflicts.length)
+						return this.notify(t('Уже входят в Russia inside — ', 'Already in Russia inside — ') +
+							conflicts.map(item => item.label).join(', '), true);
+				}
+				if (!window.confirm(t('Применить правила? VPN может кратко отключиться.',
+					'Apply routing rules? VPN may briefly disconnect.')))
+					return;
+				this.run(async () => {
+					await request('routes', payload);
+					this.notify(t('Применение правил…', 'Applying rules…'));
+					const data = await waitForJob();
+					if (!data.last_routes?.ok)
+						throw new Error(data.last_routes?.message || t('Проверьте журнал.', 'Check history.'));
+					this.data = data;
+					this.overview();
+					this.notify(t('Правила применены', 'Rules applied'));
+				});
+			}, 'cbi-button-apply');
+			apply.disabled = true;
+			form.addEventListener('input', () => {
+				sync();
+				this.dirty = true;
+				apply.disabled = false;
+			});
+			form.append(el('div', 'ps-actions', apply, button(t('Сбросить', 'Reset'), () => this.run(async () => {
+				await this.refresh();
+				this.notify('');
+			}))));
+		}
+		return form;
+	},
+
+	updateSoftware(version) {
+		if (this.dirty) {
+			this.notify(t('Сначала примените или сбросьте изменения правил.', 'Apply or reset rule changes first.'), true);
+			return;
+		}
+		if (version && !window.confirm([
+			t('Обновить Perekop до ', 'Update Perekop to ') + version + '?',
+			this.data.software.notes,
+			t('Страница перезагрузится. Настройки VPN сохранятся.', 'The page will reload. VPN settings will be kept.')
+		].filter(Boolean).join('\n\n')))
+			return;
+		this.run(async () => {
+			this.notify(version ? t('Обновляю Perekop…', 'Updating Perekop…') : t('Проверяю GitHub…', 'Checking GitHub…'));
+			await request(version ? 'update' : 'check_update', version ? { version, digest: this.data.software.digest } : {});
+			this.data = await waitForJob();
+			const info = this.data.software;
+			this.overview();
+			if (info.error)
+				throw new Error(updateError(info.error));
+			if (version) {
+				if (info.current !== version)
+					throw new Error(t('Не удалось подтвердить версию Perekop.', 'Could not verify Perekop version.'));
+				window.location.reload();
+				return;
+			}
+			this.notify(info.available ? t('Доступна версия ', 'Available version ') + info.latest :
+				t('Новых версий Perekop нет.', 'No new Perekop release.'));
+		});
+	},
+
+	diagnostics() {
+		const { subscriptions, events, overview: o = {}, diagnostics: d = {}, groups = [] } = this.data;
+		const state = value => value == null ? '—' : value ? el('span', 'ps-online', t('Работает', 'OK')) :
+			el('span', 'ps-error', t('Недоступен', 'Unavailable'));
+		const panel = (name, ...rows) => el('section', 'cbi-section ps-panel', el('h3', '', name), ...rows);
+		const uptime = d.uptime == null ? '—' : Math.floor(d.uptime / 86400) + t(' д ', ' d ') +
+			Math.floor(d.uptime / 3600 % 24) + t(' ч ', ' h ') + Math.floor(d.uptime / 60 % 60) + t(' мин', ' min');
+		const box = el('div', '',
+			el('div', 'ps-line', el('span', '', o.checked_at ? t('Проверка DNS и HTTPS · ', 'DNS and HTTPS checked · ') + dateTime(o.checked_at) :
+				t('Запустите проверку DNS и HTTPS', 'Run DNS and HTTPS checks')), this.writable ? this.probeButton() : null),
+			el('div', 'ps-list ps-diagnostics',
+				panel(t('Соединение', 'Connection'),
+					metric('Podkop', state(o.running)), metric('DNS', state(o.dns)),
+					metric(t('Режим DNS', 'DNS mode'), d.dns_mode),
+					metric(t('Автообновление · cron', 'Update scheduler · cron'), state(d.cron))),
+				panel(t('Роутер', 'Router'),
+					metric('OpenWrt', d.openwrt), metric('Podkop', d.podkop), metric(t('Движок', 'Engine'), d.engine),
+					metric(t('Время работы', 'Uptime'), uptime),
+					metric(t('Доступно ОЗУ', 'Available RAM'), d.memory_total ? bytes(d.memory_available) + ' / ' + bytes(d.memory_total) : '—')),
+				panel(t('Маршрутизация', 'Routing'),
+					metric(t('Режим', 'Mode'), d.proxy_mode), metric(t('Правила DNS', 'DNS rules'), d.dns_rules),
+					metric(t('Правила маршрутов', 'Route rules'), d.route_rules), metric(t('Наборы правил', 'Rule sets'), d.rule_sets)),
+				panel(t('Серверы с ответом', 'Responding servers'),
+					...groups.map(g => metric((g.prefix || t('Другие', 'Other')) + (this.data.sections.length > 1 ? ' · ' + g.section : ''),
+						g.servers.filter(n => n.delay > 0).length + ' / ' + g.servers.length)),
+					o.interval ? metric(t('Интервал URLTest', 'URLTest interval'), o.interval) : null,
+					o.tolerance != null ? metric(t('Порог переключения', 'Switch threshold'), o.tolerance + t(' мс', ' ms')) : null)));
+		const info = this.data.software;
+		if (info)
+			box.prepend(el('div', 'ps-line',
+				el('div', '', el('strong', '', 'Perekop ' + info.current),
+					info.error ? el('small', 'ps-error', updateError(info.error)) :
+						el('small', '', t('Проверка обновлений · ', 'Update check · ') + dateTime(info.checked))),
+				this.writable ? button(t('Проверить обновления', 'Check for updates'), () => this.updateSoftware()) : null));
 		const settings = el('details', 'ps-tools', el('summary', '', t('Настройки и восстановление', 'Settings and recovery')),
 			el('p', '', t('В экспорт входят настройки подписок без URL и идентификаторов устройств.',
 				'The export contains subscription settings without URLs or device identifiers.')),
@@ -369,11 +600,55 @@ return view.extend({
 			log.append(el('div', 'ps-event', el('time', '', dateTime(event.time)), el('b', '', event.id), el('span', '', describe(event.message))));
 		if (!events || !events.length)
 			log.append(el('p', '', t('Событий пока нет', 'No events yet')));
-		this.content.replaceChildren(title, body, tools, log, settings);
-		if (busy) {
+		box.append(log, settings);
+		return box;
+	},
+
+	overview() {
+		this.editor = false;
+		this.dirty = false;
+		const logPosition = this.content.querySelector('.ps-log')?.scrollTop;
+		const recoveryOpen = this.content.querySelector('.ps-tools')?.open;
+		const info = this.data.software;
+		const title = el('div', 'ps-actions', el('h2', '', 'Perekop'), info ? el('small', '', info.current) : null);
+		const header = el('div', 'ps-line', title);
+		if (info?.available && this.writable && !this.data.busy)
+			title.append(button(t('Обновить до ', 'Update to ') + info.latest,
+				() => this.updateSoftware(info.latest), 'cbi-button-apply'));
+		const overview = this.data.overview;
+		if (overview)
+			header.append(el('span', overview.running ? 'ps-online' : 'ps-error', el('span', 'ps-dot'),
+				overview.running ? t('Podkop запущен', 'Podkop running') : t('Podkop недоступен', 'Podkop unavailable')));
+		const nav = el('nav', 'ps-nav');
+		const pages = {
+			servers: t('Серверы', 'Servers'),
+			subscriptions: t('Подписки', 'Subscriptions'),
+			routes: t('Правила', 'Rules'),
+			diagnostics: t('Диагностика', 'Diagnostics')
+		};
+		for (const [key, title] of Object.entries(pages)) {
+			const link = button(title, () => {
+				if (key === this.page)
+					return;
+				if (this.dirty && !window.confirm(t('Отменить изменения правил?', 'Discard unsaved routing changes?')))
+					return;
+				this.page = key;
+				this.notify('');
+				this.overview();
+			});
+			if (key === this.page)
+				link.setAttribute('aria-current', 'page');
+			nav.append(link);
+		}
+		const body = this[this.page]();
+		this.content.replaceChildren(header, nav, body);
+		if (logPosition && body.querySelector('.ps-log'))
+			body.querySelector('.ps-log').scrollTop = logPosition;
+		if (recoveryOpen && body.querySelector('.ps-tools'))
+			body.querySelector('.ps-tools').open = true;
+		if (this.data.busy) {
 			this.content.insertBefore(el('p', 'spinning', t('Выполняется операция…', 'Operation in progress…')), body);
-			for (const control of this.content.querySelectorAll('button'))
-				control.disabled = true;
+			body.inert = true;
 		}
 	},
 
@@ -483,6 +758,7 @@ return view.extend({
 						'Switch ' + config.section + ' to URLTest and apply the subscription? The old connection will be backed up. VPN may briefly disconnect.')))
 						return;
 					await request('save', config);
+					this.page = 'subscriptions';
 					fields.url.value = '';
 					if (convert) {
 						await request('apply', { id: config.id, convert: true });
@@ -496,23 +772,15 @@ return view.extend({
 				}
 				await request('preview', config);
 				this.notify(t('Загрузка подписки…', 'Fetching subscription…'));
-				const end = Date.now() + 120000;
-				do {
-					await new Promise(resolve => setTimeout(resolve, 1500));
-					this.data = await request('status');
-					if (this.data.busy)
-						continue;
-					const response = this.data.previews?.[config.id] ||
-						this.data.subscriptions.find(sub => sub.id === config.id)?.preview;
-					if (!response || typeof response.ok !== 'boolean')
-						throw new Error(t('Нет результата проверки. Проверьте журнал.', 'Missing preview. Check the log.'));
-					result.replaceChildren(showServers(response, excluded, changed));
-					stale.textContent = '';
-					this.notify(response.ok ? '' : response.message, !response.ok);
-					result.scrollIntoView({ block: 'nearest' });
-					return;
-				} while (Date.now() < end);
-				throw new Error(t('Проверка затянулась. Проверьте журнал.', 'Preview timed out. Check history.'));
+				this.data = await waitForJob();
+				const response = this.data.previews?.[config.id] ||
+					this.data.subscriptions.find(sub => sub.id === config.id)?.preview;
+				if (!response || typeof response.ok !== 'boolean')
+					throw new Error(t('Нет результата проверки. Проверьте журнал.', 'Missing preview. Check the log.'));
+				result.replaceChildren(showServers(response, excluded, changed));
+				stale.textContent = '';
+				this.notify(response.ok ? '' : response.message, !response.ok);
+				result.scrollIntoView({ block: 'nearest' });
 			});
 		};
 		const cancel = () => {

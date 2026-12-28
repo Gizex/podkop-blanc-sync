@@ -20,8 +20,8 @@ PRESETS = Path("/usr/share/podkop-subscriptions/presets")
 ENGINE = Path("/usr/bin/podkop-blanc-sync")
 LOCK = Path("/var/run/podkop-blanc-sync.lock")
 STATE = Path("/var/lib/podkop-sub/gui.json")
-ACTIONS = ("preview", "apply", "probe", "rollback")
-METHODS = ("status", "select", "save", "remove", "import_config", *ACTIONS)
+ACTIONS = ("routes", "preview", "apply", "probe", "rollback")
+METHODS = ("status", "check_update", "update", "select", "save", "remove", "import_config", *ACTIONS)
 ID = re.compile(r"[a-z][a-z0-9_]{0,31}")
 
 
@@ -212,21 +212,133 @@ def save(method, payload, items):
         raise
 
 
-def load_engine():
-    loader = importlib.machinery.SourceFileLoader("podkop_sync", str(ENGINE))
+def load_module(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
     sys.modules[loader.name] = module
     loader.exec_module(module)
     return module
 
 
+def software():
+    return load_module("perekop_update", PRESETS.parent / "update.py")
+
+
+def run_update(version=None, scheduled=False):
+    manager = load_module("perekop_manage", PRESETS.parent / "manage.py")
+    return software().run(manager, version, scheduled)
+
+
+def load_engine():
+    return load_module("podkop_sync", ENGINE)
+
+
+def load_routes():
+    return load_module("podkop_routes", PRESETS.parent / "routes.py")
+
+
+def runtime(engine):
+    try:
+        return json.loads(engine.SING_BOX_CONFIG.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def check_dns(config):
+    for inbound in config.get("inbounds", []):
+        if inbound.get("listen_port") != 53 or not inbound.get("listen"):
+            continue
+        try:
+            result = subprocess.run(["nslookup", "-type=A", "example.org", inbound["listen"]],
+                                    timeout=6, capture_output=True)
+            answer = result.stdout.partition(b"Name:")[2]
+            return result.returncode == 0 and bool(re.search(rb"Address(?: \d+)?:\s+\d+\.", answer))
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    return None
+
+
+def diagnostics(engine, data):
+    modes = section_modes()
+    names = [name for name, mode in modes.items() if mode == "urltest"]
+    groups = inventory(names, [], engine, engine.clash_proxies() or {})
+    nodes = [node for group in groups for node in group["servers"] if node["tag"]]
+    dns = check_dns(runtime(engine))
+    base = engine.clash_base()
+    delays = engine.probe_delays(base, [node["tag"] for node in nodes]) if base else {}
+    data["check"] = {"time": int(time.time()), "dns": dns,
+                     "delays": {node["key"]: delays[node["tag"]] for node in nodes if node["tag"] in delays}}
+    count = sum(ms > 0 for ms in delays.values())
+    dns_status = "—" if dns is None else "OK" if dns else "FAIL"
+    return {"ok": bool(count) and dns is not False, "message": f"DNS {dns_status} · HTTPS {count}/{len(nodes)}"}
+
+
+def read_optional(path):
+    try:
+        return Path(path).read_text(errors="replace")
+    except OSError:
+        return ""
+
+
+def diagnostic_summary(config, proxy_mode):
+    # Read installed metadata locally. Spawning apk or sing-box on each LuCI poll is costly.
+    packages = read_optional("/lib/apk/db/installed") or read_optional("/usr/lib/opkg/status")
+    versions = dict(re.findall(
+        r"^(?:P:|Package: )(podkop|podkop-engine|sing-box(?:-tiny)?)\n(?:V:|Version: )(\S+)",
+        packages, re.M))
+    release = re.search(r"""^VERSION_ID=["']?([\w.+-]+)""", read_optional("/etc/os-release"), re.M)
+    uptime = re.match(r"\d+", read_optional("/proc/uptime"))
+    memory = {name: int(kb) * 1024 for name, kb in re.findall(
+        r"^(MemTotal|MemAvailable):\s+(\d+) kB", read_optional("/proc/meminfo"), re.M)}
+    pid = read_optional("/var/run/crond.pid").strip()
+    job = "*/5 * * * * /usr/libexec/rpcd/podkop.subscriptions tick"
+    cron = (pid.isdecimal() and read_optional(f"/proc/{pid}/comm").strip() == "crond"
+            and sum(" ".join(line.split()) == job for line in read_optional("/etc/crontabs/root").splitlines()) == 1)
+    dns, route = config.get("dns") or {}, config.get("route") or {}
+    fake = (dns.get("fakeip") or {}).get("enabled") or any(
+        server.get("type") == "fakeip" for server in dns.get("servers") or [])
+    return {"openwrt": release[1] if release else None, "podkop": versions.get("podkop"),
+            "engine": versions.get("podkop-engine") or versions.get("sing-box") or versions.get("sing-box-tiny"),
+            "uptime": int(uptime[0]) if uptime else None, "memory_total": memory.get("MemTotal"),
+            "memory_available": memory.get("MemAvailable"), "cron": cron, "proxy_mode": proxy_mode,
+            "dns_mode": ("FakeIP" if fake else "Real IP") if dns else None,
+            "dns_rules": len(dns.get("rules") or []) if dns else None,
+            "route_rules": len(route.get("rules") or []) if route else None,
+            "rule_sets": len(route.get("rule_set") or []) if route else None}
+
+
+def overview(engine, clash, groups, names, check, config):
+    section = "main" if "main" in names else next(iter(names), "")
+    proxies = clash.get("proxies", {})
+    auto_tag = section + "-urltest-out"
+    current = engine.selector_now(clash, section)
+    nodes = [node for group in groups if group["section"] == section for node in group["servers"]]
+    active = next((node for node in nodes if node["active"]), {})
+    prefix = next((g["prefix"] for g in groups if g["section"] == section and active in g["servers"]), "")
+    title = " · ".join(filter(None, (prefix, active.get("name"))))
+    urltest = next((out for out in config.get("outbounds", [])
+                    if out.get("tag") == auto_tag), {})
+    return {"running": bool(proxies.get(section + "-out")), "section": section,
+            "active": title, "delay": active.get("delay", 0),
+            "auto": current == auto_tag, "interval": urltest.get("interval"),
+            "tolerance": urltest.get("tolerance"), "dns": check.get("dns"),
+            "checked_at": check.get("time"), "total": len(nodes),
+            "healthy": sum(node["delay"] > 0 for node in nodes)}
+
+
 def worker(job):
+    if job["method"] in ("check_update", "update"):
+        return run_update(job.get("version"))
     data = state()
     method = job["method"]
     rows = job["rows"]
     try:
         engine = load_engine()
-        if method == "rollback":
+        if method == "routes":
+            results = {"routes": load_routes().apply(job["rules"], engine)}
+        elif method == "probe" and not rows:
+            results = {"diagnostics": diagnostics(engine, data)}
+        elif method == "rollback":
             results = {"rollback": engine.rollback_subscription()}
         else:
             with tempfile.TemporaryDirectory(dir="/tmp") as folder:
@@ -245,12 +357,14 @@ def worker(job):
                         cached[field] = result[field]
                 continue
             result["time"] = int(time.time())
-            if method == "preview":
+            if method == "routes":
+                data["last_routes"] = result
+            elif method == "preview":
                 data["previews"] = {key: result}
-            elif method == "probe":
+            elif method == "probe" and rows:
                 cached = data["results"].setdefault(key, {})
                 cached.update({k: v for k, v in result.items() if k in ("alive", "total", "next_fetch", "kept", "servers")})
-            elif method != "rollback":
+            elif method not in ("rollback", "routes", "probe"):
                 old = data["results"].get(key, {})
                 data["results"][key] = {**old, **result}
                 data["previews"].pop(key, None)
@@ -260,7 +374,9 @@ def worker(job):
         key = rows[0]["id"] if rows else method
         message = method + ": " + type(exc).__name__
         event(data, key, message)
-        if method == "preview":
+        if method == "routes":
+            data["last_routes"] = {"ok": False, "message": message, "time": int(time.time())}
+        elif method == "preview":
             data["previews"] = {key: {"ok": False, "message": message}}
         success = False
     atomic_write(STATE, json.dumps(data, ensure_ascii=False))
@@ -271,10 +387,16 @@ def server_key(link):
     return hashlib.sha256(link.encode()).hexdigest()[:24]
 
 
-def inventory(section_names, subscriptions):
-    engine = load_engine()
+def transport_label(query):
+    transport = {"tcp": "TCP", "raw": "TCP", "xhttp": "XHTTP", "splithttp": "XHTTP",
+                 "ws": "WS", "grpc": "gRPC", "httpupgrade": "HTTPUpgrade"}.get(
+                     query.get("type", "").lower())
+    security = {"tls": "TLS", "reality": "Reality"}.get(query.get("security", "").lower())
+    return " · ".join(filter(None, (transport, security)))
+
+
+def inventory(section_names, subscriptions, engine, clash):
     owners = [engine.Provider({**row, "url_file": url_file(row["id"])}) for row in subscriptions]
-    clash = engine.clash_proxies() or {}
     proxies = clash.get("proxies", {})
     groups = {}
     for section in section_names:
@@ -305,6 +427,7 @@ def inventory(section_names, subscriptions):
             tag = f"{section}-{index}-out"
             group["servers"].append({
                 "name": label or f"#{index}",
+                "transport": transport_label(engine.query_of(link)),
                 "delay": engine.delay_of(proxies.get(tag, {})), "active": tag == active,
                 "tag": tag if tag in choices else "",
                 "key": server_key(link),
@@ -345,9 +468,24 @@ def dispatch(method, payload):
                     for key, row in configs().items()]
             modes = section_modes()
             names = [name for name, mode in modes.items() if mode == "urltest"]
-            return {"ok": True, "busy": busy, "subscriptions": rows, "sections": list(modes),
+            engine = load_engine()
+            clash = engine.clash_proxies() or {}
+            groups = inventory(names, rows, engine, clash)
+            check = data.get("check", {})
+            if time.time() - check.get("time", 0) < 60:
+                for group in groups:
+                    for node in group["servers"]:
+                        node["delay"] = check["delays"].get(node["key"], node["delay"])
+            try:
+                rules = load_routes().status()
+            except (OSError, ValueError, subprocess.SubprocessError):
+                rules = {"available": False}
+            config = runtime(engine)
+            summary = overview(engine, clash, groups, names or list(modes), check, config)
+            return {"ok": True, "software": software().status(), "busy": busy, "subscriptions": rows, "sections": list(modes),
                     "single": [name for name, mode in modes.items() if mode == "url"],
-                    "groups": inventory(names, rows),
+                    "groups": groups, "routes": rules, "last_routes": data.get("last_routes"),
+                    "overview": summary, "diagnostics": diagnostic_summary(config, modes.get(summary["section"])),
                     "presets": presets(), "events": data["events"], "previews": data["previews"]}
         require(not busy, "Busy")
         if method == "select":
@@ -370,7 +508,7 @@ def dispatch(method, payload):
             else:
                 require(url_file(row["id"]).exists(), "Subscription URL required")
             rows = [row]
-        elif method == "rollback":
+        elif method in ("rollback", "routes", "check_update", "update") or (method == "probe" and not payload.get("id")):
             rows = []
         else:
             key = payload.get("id")
@@ -381,6 +519,13 @@ def dispatch(method, payload):
             if method == "apply" and key and payload.get("convert") is True:
                 rows[0]["convert"] = True
         job = {"method": method, "rows": rows, "url": url}
+        if method == "update":
+            info = software().status()
+            require(info["available"] and payload == {"version": info["latest"], "digest": info["digest"]},
+                    "Check updates first")
+            job["version"] = info["latest"]
+        if method == "routes":
+            job["rules"] = payload
         if method == "tick":
             return {"ok": worker(job)}
         # The inherited flock covers the full job, including Podkop reload.
@@ -411,6 +556,15 @@ def main():
         else:
             require(command in ("tick", "migrate"), "Invalid command")
             result = dispatch(command, {})
+            if command == "tick":
+                # Subscription sync has priority. Never block another job waiting for this lock.
+                with LOCK.open("a") as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        pass
+                    else:
+                        run_update(scheduled=True)
     except Invalid as exc:
         result = {"ok": False, "message": str(exc)}
     except Exception as exc:
