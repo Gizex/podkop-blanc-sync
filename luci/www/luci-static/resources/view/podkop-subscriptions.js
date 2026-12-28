@@ -20,7 +20,7 @@ function configOf(source) {
 }
 
 const calls = {};
-for (const method of ['status', 'preview', 'save', 'remove', 'apply', 'probe', 'rollback', 'import_config'])
+for (const method of ['status', 'select', 'preview', 'save', 'remove', 'apply', 'probe', 'rollback', 'import_config'])
 	calls[method] = rpc.declare({
 		object: 'podkop.subscriptions',
 		method: method,
@@ -284,7 +284,28 @@ return view.extend({
 		file.click();
 	},
 
-	card(item) {
+	serverList(group) {
+		const current = group.servers.find(node => node.active);
+		const summary = t('Серверы', 'Servers') + ' · ' + group.servers.length;
+		const list = el('details', 'ps-group', el('summary', '', summary,
+			current ? el('small', 'ps-online', (group.auto ? t('Авто', 'Auto') : t('Выбран', 'Selected')) + ' · ' + current.name) : null));
+		list.dataset.group = JSON.stringify([group.section, group.prefix]);
+		list.open = this.openGroups?.has(list.dataset.group) || false;
+		const choose = (tag, key) => this.execute('select', {section: group.section, tag, key});
+		for (const node of group.servers) {
+			const delay = node.delay > 0 ? node.delay + t(' мс', ' ms') : '—';
+			const name = el('span', node.active ? 'ps-online' : '', node.name);
+			const control = this.writable && node.tag && (!node.active || group.auto)
+				? button(t('Выбрать', 'Select'), () => choose(node.tag, node.key))
+				: node.active ? '✓' : null;
+			list.append(el('div', 'ps-line', name, el('span', '', delay, ' ', control)));
+		}
+		if (current && !group.auto && this.writable)
+			list.append(button(t('Вернуть автовыбор', 'Return to auto'), () => choose(group.section + '-urltest-out')));
+		return list;
+	},
+
+	card(item, group) {
 		const status = item.status || {};
 		const badge = !item.has_url ? t('Нужен URL', 'URL required') :
 			!item.enabled ? t('Выключено', 'Disabled') :
@@ -298,16 +319,17 @@ return view.extend({
 			el('small', '', item.id + ' · Podkop / ' + item.section),
 			el('div', 'ps-metrics',
 				metric(t('Доступно адресов', 'Hosts online'), count),
-				metric(t('Серверы', 'Servers'), status.kept ?? '—'),
 				metric(t('Последняя проверка', 'Last check'), dateTime(status.time)),
 				metric(t('Следующая проверка подписки', 'Next fetch'), active ? dateTime(status.next_fetch) : '—')),
 			usageDetails(status.usage),
 			status.message ? el('p', status.ok === false ? 'ps-error' : '', describe(status.message)) : null);
+		if (group)
+			card.append(this.serverList(group));
 		if (this.writable) {
 			const actions = el('div', 'ps-actions',
 				button(t('Настроить', 'Configure'), () => this.edit(item)),
-				item.has_url ? button(t('Серверы', 'Servers'), () => this.edit(item, true)) : null,
-				active ? button(t('Обновить', 'Update'), () => this.apply(item.id), 'cbi-button-apply') : null);
+				item.has_url ? button(t('Проверить подписку', 'Preview subscription'), () => this.edit(item, true)) : null,
+				active && !this.data.single?.includes(item.section) ? button(t('Обновить', 'Update'), () => this.apply(item.id), 'cbi-button-apply') : null);
 			card.append(actions);
 		}
 		return card;
@@ -315,17 +337,24 @@ return view.extend({
 
 	overview() {
 		this.editor = false;
-		const { subscriptions, events, busy } = this.data;
+		const { subscriptions, events, busy, groups = [] } = this.data;
+		this.openGroups = new Set(Array.from(this.content.querySelectorAll('.ps-group[open]'), node => node.dataset.group));
 		const add = button(t('Добавить подписку', 'Add subscription'), () => this.edit(), 'cbi-button-add');
-		const title = el('div', 'ps-line', el('h2', '', t('Подписки Podkop', 'Podkop Subscriptions')),
+		const title = el('div', 'ps-line', el('h2', '', t('Серверы и подписки Podkop', 'Podkop servers and subscriptions')),
 			this.writable ? add : null);
-		const body = el('div', 'ps-list', ...subscriptions.map(item => this.card(item)));
-		if (!subscriptions.length)
+		const body = el('div', 'ps-list', ...subscriptions.map(item =>
+			this.card(item, groups.find(group => group.subscription === item.id))));
+		for (const group of groups.filter(group => !group.subscription))
+			body.append(el('section', 'cbi-section ps-card',
+				el('div', 'ps-line', el('h3', '', group.prefix || t('Другие серверы', 'Other servers')),
+					el('strong', '', t('Вручную', 'Manual'))),
+				el('small', '', 'Podkop / ' + group.section), this.serverList(group)));
+		if (!body.childElementCount)
 			body.append(el('p', '', t('Добавьте ссылку на подписку VLESS.', 'Add a VLESS subscription URL.')));
 		const tools = el('div', 'ps-actions');
 		if (this.writable && subscriptions.some(item => item.enabled && item.has_url))
-			tools.append(button(t('Проверить доступность', 'Check availability'), () => this.execute('probe', {})),
-				button(t('Обновить все', 'Update all'), () => this.apply(), 'cbi-button-apply'));
+			tools.append(button(t('Проверить адреса подписок', 'Check subscription hosts'), () => this.execute('probe', {})),
+				button(t('Обновить подписки', 'Update subscriptions'), () => this.apply(), 'cbi-button-apply'));
 		const settings = el('details', 'ps-tools', el('summary', '', t('Настройки и восстановление', 'Settings and recovery')),
 			el('p', '', t('В экспорт входят настройки подписок без URL и идентификаторов устройств.',
 				'The export contains subscription settings without URLs or device identifiers.')),
@@ -353,7 +382,9 @@ return view.extend({
 		this.notify('');
 		const presets = this.data.presets;
 		const current = item || presets.blanc;
-		const sections = Object.fromEntries(this.data.sections.map(section => [section, section]));
+		const single = section => this.data.single?.includes(section);
+		const sections = Object.fromEntries(this.data.sections.map(section =>
+			[section, single(section) ? section + ' · Connection URL → URLTest' : section]));
 		const fields = {
 			preset: select({ blanc: 'BlancVPN', sirius: 'SiriusVPN', generic: t('Свой провайдер', 'Custom') }, current.preset || 'blanc'),
 			id: input('text', current.id, { required: true, pattern: '[a-z][a-z0-9_]{0,31}', readOnly: !!item }),
@@ -435,7 +466,7 @@ return view.extend({
 				return;
 			const config = read();
 			if (!config.section)
-				return this.notify(t('Настройте в Podkop секцию Proxy / URLTest', 'Configure a Proxy / URLTest section in Podkop'), true);
+				return this.notify(t('В Podkop выберите Proxy → Connection URL или URLTest', 'Choose Proxy → Connection URL or URLTest in Podkop'), true);
 			if (!item && this.data.subscriptions.some(sub => sub.id === config.id))
 				return this.notify(t('Такой ID уже существует', 'ID already exists'), true);
 			if (config.interval_minutes > 0 && config.interval_minutes < 5)
@@ -446,8 +477,19 @@ return view.extend({
 						!window.confirm(t('Старые серверы останутся в прежней секции с прежним префиксом. Продолжить?',
 							'Existing entries will keep their old section and prefix. Continue?')))
 						return;
+					const convert = single(config.section) && config.enabled;
+					if (convert && !window.confirm(t(
+						'Переключить ' + config.section + ' на URLTest и применить подписку? Старое подключение сохранится в резервной копии. VPN может кратко отключиться.',
+						'Switch ' + config.section + ' to URLTest and apply the subscription? The old connection will be backed up. VPN may briefly disconnect.')))
+						return;
 					await request('save', config);
 					fields.url.value = '';
+					if (convert) {
+						await request('apply', { id: config.id, convert: true });
+						await this.refresh();
+						this.notify(t('Применение запущено. Результат появится в журнале.', 'Applying subscription. See history for the result.'));
+						return;
+					}
 					await this.refresh();
 					this.notify(t('Настройки сохранены. Нажмите «Обновить», чтобы применить их сейчас.', 'Settings saved. Click Update to apply now.'));
 					return;
@@ -484,9 +526,16 @@ return view.extend({
 				field(t('Минимум серверов', 'Minimum servers'), fields.min_kept),
 				field(t('Имя содержит', 'Name contains'), fields.name_must_contain),
 				...Object.entries(lists).map(([key, label]) => field(label, fields[key]))));
+		const save = button('', () => submit(false), 'cbi-button-apply');
+		const updateLabel = () => {
+			save.textContent = single(fields.section.value) && fields.enabled.checked
+				? t('Применить', 'Apply') : t('Сохранить', 'Save');
+		};
+		fields.section.onchange = fields.enabled.onchange = updateLabel;
+		updateLabel();
 		const actions = el('div', 'ps-actions',
 			button(t('Проверить подписку', 'Preview subscription'), () => submit(true)),
-			button(t('Сохранить', 'Save'), () => submit(false), 'cbi-button-apply'),
+			save,
 			button(t('Отмена', 'Cancel'), cancel));
 		if (item)
 			actions.append(button(t('Удалить', 'Delete'), () => this.execute('remove', { id: item.id },

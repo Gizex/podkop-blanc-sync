@@ -7,7 +7,7 @@
 		"write": {
 			"ubus": {
 				"podkop.subscriptions": [
-					"save", "remove", "preview", "apply", "probe", "rollback", "import_config"
+					"select", "save", "remove", "preview", "apply", "probe", "rollback", "import_config"
 				]
 			}
 		}

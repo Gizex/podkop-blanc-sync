@@ -301,6 +301,14 @@ class ScheduleTest(unittest.TestCase):
 
 
 class OtherProvidersTest(unittest.TestCase):
+    def test_sirius_distinguishes_xhttp_paths(self):
+        first = uri("A", extra="&path=%2Fa").replace("type=tcp", "type=xhttp")
+        second = first.replace("%2Fa", "%2Fb")
+        kept, dropped = sync.filter_links([first, second, first], sync.sirius_provider())
+        self.assertEqual(len(kept), 2)
+        self.assertEqual(dropped, ["дубль: A"])
+        self.assertNotEqual(sync.fingerprint([first]), sync.fingerprint([second]))
+
     def test_sirius_keeps_tls_and_drops_rf_word(self) -> None:
         def tls(name: str, host: str) -> str:
             return uri(name, host=host).replace("security=reality", "security=tls")
@@ -382,6 +390,18 @@ class SubscriptionTest(unittest.TestCase):
             setattr(self, name, patch.start())
             self.addCleanup(patch.stop)
 
+    def test_conversion_requires_explicit_apply(self):
+        config = dict(self.config, convert=True)
+        self.read_ts.return_value = int(sync.time.time())
+        result = sync.sync_subscription(config, "apply")
+        self.assertTrue(result["changed"])
+        self.assertEqual(self.apply_uci_and_reload.call_args.args[2], {"office"})
+
+    def test_failed_first_filter_preserves_single_connection(self):
+        config = dict(self.config, convert=True, min_kept=10)
+        self.assertFalse(sync.sync_subscription(config, "apply")["ok"])
+        self.apply_uci_and_reload.assert_not_called()
+
     def test_preview_honors_custom_blanc_filter_and_hides_secrets(self):
         data = sync.sync_subscription(self.config, "preview")
         self.assertTrue(data["ok"])
@@ -390,7 +410,7 @@ class SubscriptionTest(unittest.TestCase):
         self.assertEqual(data["added"], ["Work · Extra Токио"])
         self.assertNotIn("secret", json.dumps(data))
         self.assertNotIn("vless://", json.dumps(data))
-        self.read_uci_links.assert_called_once_with("office")
+        self.read_uci_links.assert_called_once_with("office", convert=True)
         self.apply_uci_and_reload.assert_not_called()
         self.record_result.assert_not_called()
         self.write_ts.assert_not_called()
@@ -409,7 +429,8 @@ class SubscriptionTest(unittest.TestCase):
         data = sync.sync_subscriptions(configs, "apply")
         self.assertTrue(data["home"]["ok"])
         self.apply_uci_and_reload.assert_called_once()
-        changes, _ = self.apply_uci_and_reload.call_args.args
+        changes, _, conversions = self.apply_uci_and_reload.call_args.args
+        self.assertFalse(conversions)
         self.assertEqual(set(changes), {"main", "office"})
         self.assertEqual(changes["office"][1:], old[1:])
         self.assertEqual(data["work"]["removed"], ["Work · OLD"])
@@ -473,6 +494,33 @@ class BridgeIntegrationTest(unittest.TestCase):
         response.read.return_value = b"response"
         response.headers = {"subscription-userinfo": "upload=1; download=2; total=50; expire=999"}
         self.assertEqual(sync._read_response(response)[3], {"used": 3, "total": 50, "expire": 999})
+
+    def test_single_proxy_is_readable_for_preview_only(self):
+        raw = "podkop.main.connection_type='proxy'\npodkop.main.proxy_config_type='url'"
+        with mock.patch.object(sync, "uci", return_value=raw):
+            read = sync.read_uci_links
+            self.assertEqual(read("main", convert=True), [])
+            with self.assertRaises(sync.SyncError):
+                read("main")
+
+    def test_first_batch_verifies_persisted_file_without_pending_delta(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "podkop"
+            config.write_text("initial")
+            with (
+                mock.patch.object(sync, "PODKOP_UCI", config),
+                mock.patch.object(sync, "uci", side_effect=["", "", ""]) as uci,
+                mock.patch.object(sync, "write_ts") as marker,
+            ):
+                with self.assertRaises(sync.SyncError):
+                    sync.write_uci({"main": ["new"]}, {"main": []}, {"main"})
+                batch, check = uci.call_args_list[1:]
+                self.assertIn("-t", batch.args)
+                self.assertNotEqual(batch.args[3], check.args[3])
+                self.assertIn("set podkop.main.proxy_config_type='urltest'", batch.kwargs["input_text"])
+                self.assertNotIn("delete", batch.kwargs["input_text"])
+                marker.assert_not_called()
+                self.assertEqual(config.read_text(), "initial")
 
     def test_reject_concurrent_uci_change(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -21,7 +21,12 @@ class BridgeTests(unittest.TestCase):
         api.CONFIG = root / "config"
         api.LOCK = root / "lock"
         api.STATE = root / "status"
-        api.sections = lambda: ["main"]
+        api.section_modes = lambda: {"main": "urltest"}
+        api.ENGINE = Path("podkop-blanc-sync.py")
+        self.engine = api.load_engine()
+        api.load_engine = lambda: self.engine
+        self.engine.read_uci_links = Mock(return_value=[])
+        self.engine.clash_proxies = Mock(return_value={})
         api.configs = lambda: {}
         self.item = {"id": "blanc", "url": "https://example.invalid/private"}
 
@@ -85,3 +90,29 @@ class BridgeTests(unittest.TestCase):
         self.assertFalse(api.url_file("blanc").exists())
         self.assertNotIn("private", api.STATE.read_text())
         self.assertEqual(api.state()["previews"]["blanc"]["kept"], 7)
+
+    def test_existing_groups_and_stale_selection(self):
+        engine = self.engine
+        names = ["BlancVPN", "SiriusVPN", "HoneyHole"]
+        links = ["vless://private@example.invalid:443#" + name + " · City" for name in names]
+        engine.read_uci_links.return_value = links
+        engine.clash_proxies.return_value = {"proxies": {
+            "main-out": {"now": "main-urltest-out", "all": ["main-2-out", "main-urltest-out"]},
+            "main-urltest-out": {"now": "main-2-out"},
+            "main-2-out": {"history": [{"delay": 43}]},
+        }}
+        groups = self.api.inventory(["main"], [self.api.validate(self.item)])
+        self.assertEqual([g["prefix"] for g in groups], names)
+        self.assertEqual([g["subscription"] for g in groups], ["blanc", "", ""])
+        self.assertNotIn("private", json.dumps(groups))
+        node = groups[1]["servers"][0]
+        self.assertTrue(node["active"])
+        self.assertEqual(node["delay"], 43)
+        engine.set_selector = Mock(return_value=True)
+        engine.selector_now = Mock(return_value=node["tag"])
+        self.api.select_server({**node, "section": "main"})
+        engine.set_selector.assert_called_once_with("main-2-out", "main")
+        links.pop(0)
+        with self.assertRaises(self.api.Invalid):
+            self.api.select_server({**node, "section": "main"})
+        self.assertEqual(engine.set_selector.call_count, 1)

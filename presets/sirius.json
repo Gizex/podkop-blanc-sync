@@ -14,7 +14,9 @@
     "рф"
   ],
   "transports": [
-    "tcp"
+    "tcp",
+    "xhttp",
+    "splithttp"
   ],
   "tcp_security": [
     "tls",

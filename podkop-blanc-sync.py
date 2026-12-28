@@ -105,6 +105,7 @@ class Provider:
         if not self.prefix or self.prefix.startswith("HoneyHole") or not self.prefix.isprintable():
             raise SyncError("Недопустимый префикс")
         self.enabled = data["enabled"]
+        self.convert = config.get("convert") is True
         self.interval_minutes = int(data["interval_minutes"])
         if self.interval_minutes and not 5 <= self.interval_minutes <= 10080:
             raise SyncError("Интервал должен быть от 5 до 10080 минут")
@@ -275,7 +276,7 @@ def inspect_links(uris: list[str], spec: Provider, delays: dict[str, int]) -> tu
         security = (query.get("security") or "").lower()
         xhttp = transport in {"xhttp", "splithttp"}
         allowed = spec.xhttp_security if xhttp else spec.tcp_security
-        key = endpoint_key(uri)
+        key = (endpoint_key(uri), query.get("path", "") if xhttp else "")
         reason = next((token.casefold() for token in spec.name_drop if name_dropped(low, token)), "")
         if not reason:
             if transport not in spec.transports and not (xhttp and {"xhttp", "splithttp"}.intersection(spec.transports)):
@@ -352,7 +353,11 @@ def split_current(uris: list[str]) -> tuple[list[str], list[str], list[str]]:
 def identity_key(uri: str) -> str:
     """uuid@host:port. sni и sid Blanc выдаёт новыми на каждый запрос, адрес они не меняют."""
     rest = uri[len("vless://") :].split("#", 1)[0]
-    return rest.partition("?")[0]
+    address = rest.partition("?")[0]
+    query = query_of(uri)
+    if query.get("type", "").lower() in ("xhttp", "splithttp"):
+        return address + "?xhttp=" + urllib.parse.quote(query.get("path", ""), safe="")
+    return address
 
 
 def fingerprint(uris: list[str]) -> str:
@@ -370,11 +375,19 @@ def uci(*args: str, input_text: str | None = None) -> str:
     return result.stdout.rstrip("\n")
 
 
-def read_uci_links(section: str = "main") -> list[str]:
+def read_uci_links(section: str = "main", *, convert: bool = False) -> list[str]:
     key = "podkop." + section
-    if uci("get", key + ".connection_type") != "proxy" or uci("get", key + ".proxy_config_type") != "urltest":
-        raise SyncError(f"{section}: требуется Proxy + URLTest")
-    # Preserve every existing protocol and its original list position.
+    options = uci("show", key).splitlines()
+    fields = dict(line.split("=", 1) for line in options if "=" in line)
+    mode = fields.get(key + ".proxy_config_type", "url").strip("'")
+    if fields.get(key + ".connection_type", "").strip("'") != "proxy":
+        raise SyncError(f"{section}: требуется секция Proxy")
+    if mode == "url" and not convert:
+        raise SyncError(f"{section}: подтвердите переход на URLTest в LuCI")
+    if mode not in ("url", "urltest"):
+        raise SyncError(f"{section}: требуется Connection URL или URLTest")
+    if key + ".urltest_proxy_links" not in fields:
+        return []
     return uci("-d", "\n", "get", key + ".urltest_proxy_links").splitlines()
 
 
@@ -878,7 +891,7 @@ def replace_config(source: Path) -> None:
     os.replace(tmp.name, PODKOP_UCI)
 
 
-def write_uci(changes: dict[str, list[str]], before: dict[str, list[str]]) -> Path:
+def write_uci(changes: dict[str, list[str]], before: dict[str, list[str]], convert=frozenset()) -> Path:
     # A private UCI delta prevents a failed update from discarding another editor's changes.
     ensure_clean()
     backup = backup_config()
@@ -887,11 +900,16 @@ def write_uci(changes: dict[str, list[str]], before: dict[str, list[str]]) -> Pa
         delta = Path(directory) / "delta"
         delta.mkdir()
         shutil.copyfile(backup, candidate)
-        options = ("-c", directory, "-P", str(delta))
+        options = ("-c", directory, "-t", str(delta))
         commands = []
         for section, links in changes.items():
             key = f"podkop.{section}.urltest_proxy_links"
-            commands.append("delete " + key)
+            if not links:
+                raise SyncError("Пустой URLTest")
+            if section in convert:
+                commands.append(f"set podkop.{section}.proxy_config_type='urltest'")
+            if before[section]:
+                commands.append("delete " + key)
             for uri in links:
                 if any(c in uri for c in ("\r", "\n", "\0")):
                     raise SyncError("Недопустимая ссылка в URLTest")
@@ -899,11 +917,17 @@ def write_uci(changes: dict[str, list[str]], before: dict[str, list[str]]) -> Pa
                 commands.append(f"add_list {key}='{quoted}'")
         commands.append("commit podkop")
         uci(*options, "batch", input_text="\n".join(commands) + "\n")
+        # Read the committed file without the batch's pending changes.
+        verify_dir = Path(directory) / "verify"
+        verify_dir.mkdir()
+        verify = ("-c", directory, "-t", str(verify_dir))
         for section, links in changes.items():
-            staged = uci(*options, "-d", "\n", "get", f"podkop.{section}.urltest_proxy_links")
+            staged = uci(*verify, "-d", "\n", "get", f"podkop.{section}.urltest_proxy_links")
             if staged.splitlines() != links:
                 raise SyncError("Проверка списка UCI не пройдена")
-            if read_uci_links(section) != before[section]:
+            if section in convert and uci(*verify, "get", f"podkop.{section}.proxy_config_type") != "urltest":
+                raise SyncError("Не удалось переключить секцию на URLTest")
+            if read_uci_links(section, convert=section in convert) != before[section]:
                 raise SyncError("Список Podkop изменился во время синхронизации")
         ensure_clean()
         if PODKOP_UCI.read_bytes() != backup.read_bytes():
@@ -938,10 +962,10 @@ def reload_or_restore(backup: Path) -> None:
         raise SyncError("Ошибка reload, предыдущая конфигурация восстановлена") from exc
 
 
-def apply_uci_and_reload(changes: dict[str, list[str]], before: dict[str, list[str]]) -> None:
+def apply_uci_and_reload(changes: dict[str, list[str]], before: dict[str, list[str]], convert=frozenset()) -> None:
     proxies = clash_proxies()
     saved = {s: name_for_tag(selector_now(proxies, s), before[s], s) for s in changes}
-    backup = write_uci(changes, before)
+    backup = write_uci(changes, before, convert)
     try:
         reload_or_restore(backup)
     except SyncError:
@@ -1182,18 +1206,19 @@ def inspect_subscription(spec: Provider, action: str, current: list[str]) -> tup
         message = f"После фильтра осталось {len(kept)}, минимум {spec.min_kept}"
         return {**status, "ok": False, "message": message}, []
     same = fingerprint(old) == fingerprint(kept)
-    update = not same or (repair and old != kept)
+    update = spec.convert or not same or (repair and old != kept)
     if action == "preview":
         return {**status, "ok": True, "message": "Проверка завершена"}, []
     if spec.interval_minutes:
         status["next_fetch"] = now + spec.interval_minutes * 60
     else:
         status["next_fetch"] = plan_next(now, interval_h, failed=False)
-    if update:
+    if update and not spec.convert:
         allowed_at = read_ts(RELOAD_FILE) + (TOKEN_REFRESH_GAP_S if same else RELOAD_GAP_S)
         if now < allowed_at:
             status["next_fetch"] = allowed_at
             return {**status, "ok": True, "message": "Обновление отложено до следующего разрешённого reload"}, []
+    if update:
         return {**status, "ok": True, "message": "Обновлено", "changed": True}, kept
     return {**status, "ok": True, "message": "Без изменений"}, []
 
@@ -1232,6 +1257,7 @@ def sync_subscriptions(configs: list[dict], action: str) -> dict:
     results = {}
     current = {}
     changes = {}
+    convert = set()
     for config in configs:
         pid = config["id"]
         try:
@@ -1244,7 +1270,9 @@ def sync_subscriptions(configs: list[dict], action: str) -> dict:
                 raise SyncError("Совпадают идентификаторы или префиксы подписок")
             specs[pid] = spec
             if section not in current:
-                current[section] = read_uci_links(section)
+                if action == "apply" and config.get("convert") is True:
+                    convert.add(section)
+                current[section] = read_uci_links(section, convert=action == "preview" or section in convert)
             result, kept = inspect_subscription(spec, action, current[section])
             results[pid] = result
             if kept:
@@ -1253,7 +1281,7 @@ def sync_subscriptions(configs: list[dict], action: str) -> dict:
             results[pid] = failure(exc)
     if changes:
         try:
-            apply_uci_and_reload(changes, current)
+            apply_uci_and_reload(changes, current, convert)
         except SYNC_ERRORS as exc:
             for result in results.values():
                 if result.get("changed"):

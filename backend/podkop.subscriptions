@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """LuCI rpcd bridge. Only the worker may change Podkop or fetch a subscription."""
 import fcntl
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -20,7 +21,7 @@ ENGINE = Path("/usr/bin/podkop-blanc-sync")
 LOCK = Path("/var/run/podkop-blanc-sync.lock")
 STATE = Path("/var/lib/podkop-sub/gui.json")
 ACTIONS = ("preview", "apply", "probe", "rollback")
-METHODS = ("status", "save", "remove", "import_config", *ACTIONS)
+METHODS = ("status", "select", "save", "remove", "import_config", *ACTIONS)
 ID = re.compile(r"[a-z][a-z0-9_]{0,31}")
 
 
@@ -53,13 +54,13 @@ def uci(*args):
     return subprocess.check_output(["uci", "-q", *args], text=True, timeout=5)
 
 
-def sections():
+def section_modes():
     lines = uci("show", "podkop").splitlines()
     settings = dict(line.split("=", 1) for line in lines if "=" in line)
-    return [match[1] for key, value in settings.items()
+    return {match[1]: mode for key, value in settings.items()
             if (match := re.fullmatch(r"podkop\.(\w+)\.connection_type", key))
             and value.strip("'") == "proxy"
-            and settings.get(f"podkop.{match[1]}.proxy_config_type", "").strip("'") == "urltest"]
+            and (mode := settings.get(f"podkop.{match[1]}.proxy_config_type", "url").strip("'")) in ("url", "urltest")}
 
 
 def configs():
@@ -118,7 +119,7 @@ def validate(raw):
 
 
 def check_target(item, items):
-    require(item["section"] in sections(), "Select a Podkop proxy / URLTest section")
+    require(item["section"] in section_modes(), "Select a Podkop Proxy section (Connection URL or URLTest)")
     for key, other in items.items():
         if key == item["id"] or item["section"] != other["section"]:
             continue
@@ -266,6 +267,68 @@ def worker(job):
     return success
 
 
+def server_key(link):
+    return hashlib.sha256(link.encode()).hexdigest()[:24]
+
+
+def inventory(section_names, subscriptions):
+    engine = load_engine()
+    owners = [engine.Provider({**row, "url_file": url_file(row["id"])}) for row in subscriptions]
+    clash = engine.clash_proxies() or {}
+    proxies = clash.get("proxies", {})
+    groups = {}
+    for section in section_names:
+        try:
+            links = engine.read_uci_links(section)
+        except engine.SyncError:
+            continue
+        selector = proxies.get(section + "-out", {})
+        choices = set(selector.get("all", []))
+        auto = section + "-urltest-out"
+        current = selector.get("now")
+        active = proxies.get(auto, {}).get("now") if current == auto else current
+        for index, link in enumerate(links, 1):
+            name = engine.name_of(link)
+            prefix, separator, label = name.partition(" · ")
+            owner = next((spec for spec in owners
+                          if spec.section == section and engine.owns(link, spec)), None)
+            if owner:
+                prefix = owner.prefix
+                label = name.removeprefix(prefix + " · ")
+            elif not separator:
+                prefix, label = "", name
+            subscription = owner.id if owner else ""
+            group = groups.setdefault((section, subscription, prefix), {
+                "section": section, "subscription": subscription, "prefix": prefix,
+                "auto": current == auto, "servers": [],
+            })
+            tag = f"{section}-{index}-out"
+            group["servers"].append({
+                "name": label or f"#{index}",
+                "delay": engine.delay_of(proxies.get(tag, {})), "active": tag == active,
+                "tag": tag if tag in choices else "",
+                "key": server_key(link),
+            })
+    return list(groups.values())
+
+
+def select_server(payload):
+    section = payload["section"]
+    require(section in section_modes(), "Invalid section")
+    engine = load_engine()
+    selector = (engine.clash_proxies() or {}).get("proxies", {}).get(section + "-out", {})
+    tag = payload["tag"]
+    require(tag in selector.get("all", []), "Server unavailable")
+    if tag != section + "-urltest-out":
+        match = re.fullmatch(re.escape(section) + r"-(\d+)-out", tag)
+        links = engine.read_uci_links(section)
+        require(match and 1 <= int(match[1]) <= len(links), "Invalid server")
+        link = links[int(match[1]) - 1]
+        require(server_key(link) == payload["key"], "Server list changed")
+    require(engine.set_selector(tag, section), "Podkop selector unavailable")
+    require(engine.selector_now(engine.clash_proxies(), section) == tag, "Selection failed")
+
+
 def dispatch(method, payload):
     require(method in (*METHODS, "tick", "migrate") and isinstance(payload, dict), "Invalid method")
     with LOCK.open("a") as lock:
@@ -280,9 +343,16 @@ def dispatch(method, payload):
                      "status": {k: v for k, v in data["results"].get(key, {}).items()
                                 if k not in ("servers", "added", "removed")}}
                     for key, row in configs().items()]
-            return {"ok": True, "busy": busy, "subscriptions": rows, "sections": sections(),
+            modes = section_modes()
+            names = [name for name, mode in modes.items() if mode == "urltest"]
+            return {"ok": True, "busy": busy, "subscriptions": rows, "sections": list(modes),
+                    "single": [name for name, mode in modes.items() if mode == "url"],
+                    "groups": inventory(names, rows),
                     "presets": presets(), "events": data["events"], "previews": data["previews"]}
         require(not busy, "Busy")
+        if method == "select":
+            select_server(payload)
+            return {"ok": True}
         if method == "migrate":
             migrate()
             return {"ok": True}
@@ -308,6 +378,8 @@ def dispatch(method, payload):
             if method == "tick" and not rows:
                 return {"ok": True}
             require(rows, "No enabled subscriptions")
+            if method == "apply" and key and payload.get("convert") is True:
+                rows[0]["convert"] = True
         job = {"method": method, "rows": rows, "url": url}
         if method == "tick":
             return {"ok": worker(job)}
