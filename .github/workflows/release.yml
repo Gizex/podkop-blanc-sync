@@ -1,0 +1,72 @@
+name: OpenWrt packages
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  packages:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - version: 24.10.8
+            gcc: 13.3.0
+            format: ipk
+            sha256: ac4a0405d2eea821b06f93c14ba13ffa90ad0457648903df7dde02570027ab21
+          - version: 25.12.7
+            gcc: 14.3.0
+            format: apk
+            sha256: 361302a2b1b006e4391155ad604f14f394f6e2d7ce6e196a959c786158e5dde7
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test
+        run: |
+          python3 -m unittest discover -v
+          python3 scripts/test_install.py
+          shellcheck install.sh scripts/build-package.sh
+      - name: Download and verify the official SDK
+        env:
+          VERSION: ${{ matrix.version }}
+          GCC: ${{ matrix.gcc }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential gawk gettext libncurses-dev libssl-dev python3-setuptools rsync unzip zstd
+          curl -fsSL --retry 3 "https://downloads.openwrt.org/releases/$VERSION/targets/x86/64/openwrt-sdk-$VERSION-x86-64_gcc-${GCC}_musl.Linux-x86_64.tar.zst" -o sdk.tar.zst
+          echo "$SHA256  sdk.tar.zst" | sha256sum -c -
+          mkdir sdk
+          tar --zstd -xf sdk.tar.zst -C sdk --strip-components=1
+      - name: Build architecture-independent package
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=${GITHUB_REF_NAME#v}/" packages/luci-app-podkop-subscriptions/Makefile
+          fi
+          sh scripts/build-package.sh sdk
+          mkdir dist
+          cp sdk/bin/packages/*/*/luci-app-podkop-subscriptions*.${{ matrix.format }} dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-${{ matrix.version }}
+          path: dist/
+          if-no-files-found: error
+  release:
+    needs: packages
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum *.ipk *.apk > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --repo "$GITHUB_REPOSITORY" *.ipk *.apk SHA256SUMS

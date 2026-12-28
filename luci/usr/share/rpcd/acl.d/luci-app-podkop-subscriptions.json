@@ -1,0 +1,15 @@
+{
+	"luci-app-podkop-subscriptions": {
+		"description": "Manage Podkop subscriptions",
+		"read": {
+			"ubus": { "podkop.subscriptions": [ "status" ] }
+		},
+		"write": {
+			"ubus": {
+				"podkop.subscriptions": [
+					"save", "remove", "preview", "apply", "probe", "rollback", "import_config"
+				]
+			}
+		}
+	}
+}

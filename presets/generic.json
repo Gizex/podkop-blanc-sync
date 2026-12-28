@@ -1,0 +1,24 @@
+{
+  "section": "main",
+  "enabled": true,
+  "interval_minutes": 0,
+  "min_kept": 1,
+  "keep_cities": [],
+  "name_must_contain": "",
+  "name_drop": [],
+  "transports": [
+    "tcp"
+  ],
+  "tcp_security": [
+    "tls",
+    "reality"
+  ],
+  "xhttp_security": [
+    "tls",
+    "reality"
+  ],
+  "exclude_names": [],
+  "fetch_servers": [],
+  "prefix": "Custom",
+  "preset": "generic"
+}

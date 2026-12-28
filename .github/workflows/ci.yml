@@ -13,4 +13,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m unittest -v test_podkop_blanc_sync.py
+      - run: python3 -m unittest discover -v
+      - run: python3 scripts/test_install.py
+      - run: shellcheck install.sh scripts/build-package.sh

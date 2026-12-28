@@ -1,0 +1,42 @@
+{
+  "section": "main",
+  "enabled": true,
+  "interval_minutes": 0,
+  "min_kept": 5,
+  "keep_cities": [
+    "Цюрих",
+    "Стокгольм",
+    "Копенгаген",
+    "Франкфурт",
+    "Берлин",
+    "Амстердам",
+    "Милан",
+    "Дублин",
+    "Брюссель",
+    "Прага",
+    "Осло",
+    "Будапешт",
+    "Алматы",
+    "Нью-Йорк"
+  ],
+  "name_must_contain": "extra",
+  "name_drop": [
+    "whitelist"
+  ],
+  "transports": [
+    "tcp",
+    "xhttp",
+    "splithttp"
+  ],
+  "tcp_security": [
+    "reality"
+  ],
+  "xhttp_security": [
+    "tls",
+    "reality"
+  ],
+  "exclude_names": [],
+  "fetch_servers": [],
+  "prefix": "BlancVPN",
+  "preset": "blanc"
+}

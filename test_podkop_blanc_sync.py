@@ -219,9 +219,9 @@ class TickTest(unittest.TestCase):
         now = 1_000_000
         calls: list[bool] = []
 
-        def fake_sync(check, repair, snap):
-            calls.append(repair)
-            return 0
+        def fake_fetch(*args, **kwargs):
+            calls.append(sync.is_unhealthy(snap) and not check)
+            return uri("Extra Милан"), 1, {}
 
         fd, name = tempfile.mkstemp()
         os.close(fd)
@@ -235,9 +235,13 @@ class TickTest(unittest.TestCase):
                 mock.patch.object(sync, "read_uci_links", return_value=[]),
                 mock.patch.object(sync, "probe_hosts", return_value=snap),
                 mock.patch.object(sync, "write_liveness"),
-                mock.patch.object(sync, "read_schedule", return_value=due),
+                mock.patch.object(sync, "read_provider_schedule", return_value=due),
                 mock.patch.object(sync, "read_ts", return_value=now - attempt_age),
-                mock.patch.object(sync, "run_sync", fake_sync),
+                mock.patch.object(sync, "fetch_subscription", fake_fetch),
+                mock.patch.object(sync, "write_ts"),
+                mock.patch.object(sync, "load_profile", return_value={}),
+                mock.patch.object(sync, "record_result"),
+                mock.patch.object(sync, "clash_proxies", return_value=None),
                 mock.patch.object(sync, "log"),
             ):
                 sync.tick(check=check, force=force)
@@ -284,7 +288,7 @@ class ScheduleTest(unittest.TestCase):
     def test_other_profile_interval_with_jitter(self) -> None:
         for _ in range(50):
             nxt = sync.plan_next(1000, 6, failed=False)
-            self.assertTrue(1000 + 6 * 3600 * 0.85 <= nxt <= 1000 + 6 * 3600 * 1.15)
+            self.assertLessEqual(abs(nxt - (1000 + 6 * 3600)), 6 * 3600 * 15 // 100)
 
     def test_no_interval_uses_poll_window(self) -> None:
         nxt = sync.plan_next(0, None, failed=False)
@@ -363,46 +367,176 @@ class OtherProvidersTest(unittest.TestCase):
             self.assertEqual(sync.read_provider_schedule("sirius", path), 50)
 
 
+class SubscriptionTest(unittest.TestCase):
+    config = {"id": "work", "preset": "blanc", "prefix": "Work", "min_kept": 1,
+              "url_file": "/tmp/work.url", "keep_cities": ["Токио"], "section": "office"}
+
+    def setUp(self):
+        for name, value in {
+            "read_url": "https://example.invalid/secret", "load_profile": {}, "clash_proxies": None,
+            "probe_hosts": None, "write_ts": None, "record_result": None, "read_ts": 0,
+            "read_provider_schedule": None, "apply_uci_and_reload": None, "read_uci_links": [],
+            "fetch_subscription": (uri("Extra Токио"), 1, {"used": 42}),
+        }.items():
+            patch = mock.patch.object(sync, name, return_value=value)
+            setattr(self, name, patch.start())
+            self.addCleanup(patch.stop)
+
+    def test_preview_honors_custom_blanc_filter_and_hides_secrets(self):
+        data = sync.sync_subscription(self.config, "preview")
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["kept"], 1)
+        self.assertEqual(data["usage"]["used"], 42)
+        self.assertEqual(data["added"], ["Work · Extra Токио"])
+        self.assertNotIn("secret", json.dumps(data))
+        self.assertNotIn("vless://", json.dumps(data))
+        self.read_uci_links.assert_called_once_with("office")
+        self.apply_uci_and_reload.assert_not_called()
+        self.record_result.assert_not_called()
+        self.write_ts.assert_not_called()
+
+    def test_excluding_last_server_cannot_erase_list(self):
+        config = dict(self.config, exclude_names=["Extra Токио"])
+        data = sync.sync_subscription(config, "apply")
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["servers"][0]["reason"], "excluded")
+        self.apply_uci_and_reload.assert_not_called()
+
+    def test_multiple_sections_one_transaction_preserves_manual_and_other_protocols(self):
+        old = [uri("Work · OLD", "old"), uri("Workshop"), "ss://example#Work"]
+        self.read_uci_links.return_value = old
+        configs = [self.config, dict(self.config, section="main", id="home")]
+        data = sync.sync_subscriptions(configs, "apply")
+        self.assertTrue(data["home"]["ok"])
+        self.apply_uci_and_reload.assert_called_once()
+        changes, _ = self.apply_uci_and_reload.call_args.args
+        self.assertEqual(set(changes), {"main", "office"})
+        self.assertEqual(changes["office"][1:], old[1:])
+        self.assertEqual(data["work"]["removed"], ["Work · OLD"])
+
+    def test_missing_or_invalid_subscription_produces_nonzero(self):
+        self.fetch_subscription.side_effect = ValueError("private")
+        with (
+            mock.patch.object(sync, "legacy_configs", return_value=[dict(self.config, url_file=SCRIPT)]),
+            mock.patch.object(sync, "log") as log,
+        ):
+            self.assertEqual(sync.tick(True, False), 1)
+            self.assertNotIn("private", str(log.call_args))
+
+    def test_multiple_subscriptions_partial_failure(self):
+        bad = dict(self.config, id="personal", prefix="Personal", min_kept=2)
+        result = sync.sync_subscriptions([self.config, bad], "apply")
+        self.assertTrue(result["work"]["ok"])
+        self.assertFalse(result["personal"]["ok"])
+        self.assertEqual(len(self.apply_uci_and_reload.call_args.args[0]["office"]), 1)
+
+    def test_disabled_skipped(self):
+        result = sync.sync_subscription(dict(self.config, enabled=False), "tick")
+        self.assertTrue(result["skipped"])
+        self.fetch_subscription.assert_not_called()
+
+
+class BridgeIntegrationTest(unittest.TestCase):
+    def test_cli_prefers_managed_config_and_skips_disabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bridge = root / "podkop.subscriptions"
+            bridge.write_text(
+                "def configs():\n"
+                "    return {'off': {'enabled': False}, 'home': {'enabled': True, 'id': 'home'}}\n"
+                "def url_file(key):\n"
+                "    return key + '.url'\n"
+            )
+            with (
+                mock.patch.object(sync, "MANAGED_CONFIG", bridge),
+                mock.patch.object(sync, "RPC_BRIDGE", str(bridge)),
+                mock.patch.object(sync, "legacy_configs") as legacy,
+            ):
+                self.assertEqual(sync.cli_configs(), [{"id": "home", "enabled": True, "url_file": "home.url"}])
+                legacy.assert_not_called()
+
+    def test_preview_does_not_switch_selector_on_two_failed_downloads(self):
+        with (
+            mock.patch.object(sync, "clash_proxies", return_value={"proxies": {"main-out": {"now": "old"}}}),
+            mock.patch.object(sync, "mixed_proxy", return_value="http://127.0.0.1:8080"),
+            mock.patch.object(sync, "fetch_once", side_effect=sync.SyncError("offline")) as fetch,
+            mock.patch.object(sync, "set_selector") as change,
+            mock.patch.object(sync, "log"),
+        ):
+            with self.assertRaises(sync.SyncError):
+                sync.fetch_subscription("https://example.invalid", {}, allow_switch=False)
+            self.assertEqual(fetch.call_count, 2)
+            change.assert_not_called()
+
+    def test_subscription_usage_from_headers(self):
+        response = mock.Mock()
+        response.read.return_value = b"response"
+        response.headers = {"subscription-userinfo": "upload=1; download=2; total=50; expire=999"}
+        self.assertEqual(sync._read_response(response)[3], {"used": 3, "total": 50, "expire": 999})
+
+    def test_reject_concurrent_uci_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "podkop"
+            config.write_text("initial")
+            with (
+                mock.patch.object(sync, "PODKOP_UCI", config),
+                mock.patch.object(sync, "uci", side_effect=["", "", "new"]),
+                mock.patch.object(sync, "read_uci_links", return_value=["concurrent"]),
+                mock.patch.object(sync, "write_ts") as marker,
+            ):
+                with self.assertRaises(sync.SyncError):
+                    sync.write_uci({"test": ["new"]}, {"test": ["before"]})
+                marker.assert_not_called()
+                self.assertEqual(config.read_text(), "initial")
+
+
 class ReloadRecoveryTest(unittest.TestCase):
-    def test_reload_interruption_keeps_marker_and_retry_skips_fetch(self) -> None:
+    def test_failed_reload_restores_original_and_retries(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pending = root / "pending_reload"
+            pending.write_text("42")
+            config = root / "podkop"
+            config.write_text("broken")
+            backup = root / "backup"
+            backup.write_text("working")
             with (
-                mock.patch.object(sync, "STATE_DIR", root),
+                mock.patch.object(sync, "PODKOP_UCI", config),
                 mock.patch.object(sync, "PENDING_RELOAD_FILE", pending),
                 mock.patch.object(sync, "RELOAD_FILE", root / "last_reload"),
-                mock.patch.object(sync, "write_uci"),
-                mock.patch.object(sync, "reload_podkop", side_effect=subprocess.CalledProcessError(1, "reload")) as reload,
-                mock.patch.object(sync, "collect_others", return_value=[]) as fetch,
-                mock.patch.object(sync, "tick_blanc", return_value=0),
-                mock.patch.object(sync, "read_uci_links", return_value=[]),
-                mock.patch.object(sync, "clash_proxies", return_value={}),
-                mock.patch.object(sync, "restore_selector"),
+                mock.patch.object(sync, "reload_podkop", side_effect=[subprocess.CalledProcessError(1, "reload"), None]) as reload,
             ):
-                with self.assertRaises(subprocess.CalledProcessError):
-                    sync.apply_uci_and_reload([])
+                with self.assertRaises(sync.SyncError):
+                    sync.reload_or_restore(backup)
+                self.assertEqual(config.read_text(), "working")
+                self.assertFalse(pending.exists())
+                self.assertEqual(reload.call_count, 2)
+
+    def test_reload_interruption_keeps_marker_and_retry_skips_fetch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pending = root / "pending_reload"
+            pending.write_text("1")
+            config = [{"id": "blanc", "url_file": SCRIPT, "enabled": False}]
+            with (
+                mock.patch.object(sync, "PENDING_RELOAD_FILE", pending),
+                mock.patch.object(sync, "RELOAD_FILE", root / "last_reload"),
+                mock.patch.object(sync, "reload_podkop", side_effect=subprocess.CalledProcessError(1, "reload")) as reload,
+                mock.patch.object(sync, "fetch_subscription") as fetch,
+            ):
+                self.assertFalse(sync.sync_subscriptions(config, "tick")["blanc"]["ok"])
                 self.assertTrue(pending.exists())
-                self.assertEqual(sync.tick(False, False), 1)
+                self.assertFalse(sync.sync_subscriptions(config, "tick")["blanc"]["ok"])
                 fetch.assert_not_called()
                 reload.assert_called_once()
-                # Check does not retry or clear pending.
-                self.assertEqual(sync.tick(True, False), 0)
+                sync.sync_subscriptions([], "preview")
                 self.assertTrue(pending.exists())
                 reload.assert_called_once()
                 sync.write_ts(root / "last_reload", 0)
                 reload.side_effect = None
-                self.assertEqual(sync.tick(False, False), 0)
+                sync.sync_subscriptions(config, "tick")
                 self.assertFalse(pending.exists())
                 self.assertEqual(reload.call_count, 2)
-
-    def test_other_provider_failure_returns_nonzero(self) -> None:
-        with (
-            mock.patch.object(sync, "collect_others", return_value=[object()]),
-            mock.patch.object(sync, "tick_blanc", return_value=0),
-            mock.patch.object(sync, "apply_fetched", return_value=1),
-        ):
-            self.assertEqual(sync.tick(True, False), 1)
 
 
 if __name__ == "__main__":

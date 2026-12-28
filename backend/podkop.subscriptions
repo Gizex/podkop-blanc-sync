@@ -1,0 +1,352 @@
+#!/usr/bin/python3
+"""LuCI rpcd bridge. Only the worker may change Podkop or fetch a subscription."""
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlsplit
+
+ROOT = Path("/etc/podkop-sub")
+CONFIG = Path("/etc/config/podkop_subscriptions")
+PRESETS = Path("/usr/share/podkop-subscriptions/presets")
+ENGINE = Path("/usr/bin/podkop-blanc-sync")
+LOCK = Path("/var/run/podkop-blanc-sync.lock")
+STATE = Path("/var/lib/podkop-sub/gui.json")
+ACTIONS = ("preview", "apply", "probe", "rollback")
+METHODS = ("status", "save", "remove", "import_config", *ACTIONS)
+ID = re.compile(r"[a-z][a-z0-9_]{0,31}")
+
+
+class Invalid(Exception):
+    """A message that is safe to show in LuCI."""
+
+
+def require(condition, message):
+    if not condition:
+        raise Invalid(message)
+
+
+def atomic_write(path, data):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        try:
+            tmp.write(data.encode())
+            tmp.flush()
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
+def presets():
+    return {name: json.loads((PRESETS / (name + ".json")).read_text())
+            for name in ("blanc", "sirius", "generic")}
+
+
+def uci(*args):
+    return subprocess.check_output(["uci", "-q", *args], text=True, timeout=5)
+
+
+def sections():
+    lines = uci("show", "podkop").splitlines()
+    settings = dict(line.split("=", 1) for line in lines if "=" in line)
+    return [match[1] for key, value in settings.items()
+            if (match := re.fullmatch(r"podkop\.(\w+)\.connection_type", key))
+            and value.strip("'") == "proxy"
+            and settings.get(f"podkop.{match[1]}.proxy_config_type", "").strip("'") == "urltest"]
+
+
+def configs():
+    if not CONFIG.exists():
+        return {}
+    data = {}
+    for line in uci("show", "podkop_subscriptions").splitlines():
+        match = re.fullmatch(r"podkop_subscriptions\.([a-z][a-z0-9_]*)=subscription", line)
+        if match:
+            key = match[1]
+            raw = uci("get", "podkop_subscriptions." + key + ".settings")
+            data[key] = validate({**json.loads(raw), "id": key})
+    return data
+
+
+def write_configs(items):
+    # JSON preserves typed arrays including empty filters. Escape the UCI quote.
+    lines = ["# Managed by podkop.subscriptions"]
+    for key, item in items.items():
+        raw = json.dumps(item, ensure_ascii=False, separators=(",", ":")).replace("'", r"\u0027")
+        lines.extend([f"config subscription '{key}'", f"\toption settings '{raw}'", ""])
+    atomic_write(CONFIG, "\n".join(lines) + "\n")
+
+
+def validate(raw):
+    require(isinstance(raw, dict), "Invalid subscription")
+    key = raw.get("id", "")
+    require(isinstance(key, str) and ID.fullmatch(key) and key not in ("hh", "other", "rollback"), "Invalid id")
+    preset = raw.get("preset", "blanc")
+    options = presets()
+    require(preset in options, "Unknown preset")
+    item = {"id": key}
+    for field, default in options[preset].items():
+        value = raw.get(field, default)
+        require(type(value) is type(default), "Invalid " + field)
+        if isinstance(value, list):
+            require(len(value) <= 500, "Too many entries")
+            for entry in value:
+                require(isinstance(entry, str) and entry.strip() and len(entry) <= 256
+                        and entry.isprintable(), "Invalid " + field)
+            value = list(dict.fromkeys(value))
+        if isinstance(value, str):
+            require(value.isprintable() and len(value) <= 128, "Invalid " + field)
+            value = value.strip()
+        item[field] = value
+    require(re.fullmatch(r"[a-zA-Z0-9_]+", item["section"]), "Invalid section")
+    require(item["prefix"] and not item["prefix"].startswith("HoneyHole"), "Invalid prefix")
+    require(1 <= item["min_kept"] <= 500, "Invalid min_kept")
+    require(item["interval_minutes"] == 0 or 5 <= item["interval_minutes"] <= 10080,
+            "Invalid interval")
+    require(bool(item["transports"]) and set(item["transports"]) <= {"tcp", "xhttp", "splithttp"},
+            "Invalid transport")
+    for field in ("tcp_security", "xhttp_security"):
+        require(set(item[field]) <= {"tls", "reality"}, "Invalid " + field)
+    return item
+
+
+def check_target(item, items):
+    require(item["section"] in sections(), "Select a Podkop proxy / URLTest section")
+    for key, other in items.items():
+        if key == item["id"] or item["section"] != other["section"]:
+            continue
+        a, b = item["prefix"], other["prefix"]
+        require(not (a.startswith(b) or b.startswith(a)), "Overlapping server prefixes")
+
+
+def url_file(key):
+    return ROOT / (key + ".url")
+
+
+def check_url(url):
+    require(isinstance(url, str) and len(url) <= 4096 and url.isprintable()
+            and url.startswith("https://") and urlsplit(url).hostname, "Expected HTTPS URL")
+
+
+def migrate():
+    if CONFIG.exists():
+        configs()
+        return
+    legacy = ROOT / "providers.json"
+    old = json.loads(legacy.read_text()) if legacy.exists() else {}
+    providers = {"blanc": {}, "sirius": {}}
+    for entry in old.get("providers", []):
+        providers[entry["id"]] = entry
+    items = {}
+    for key, entry in providers.items():
+        require(ID.fullmatch(key), "Invalid provider id")
+        require(Path(entry.get("url_file", url_file(key))) == url_file(key),
+                "Custom legacy URL path requires manual migration")
+        if not url_file(key).exists():
+            continue
+        item = validate({"preset": key if key in ("blanc", "sirius") else "generic",
+                         "fetch_servers": old.get("fetch_servers", []), **entry, "id": key})
+        check_target(item, items)
+        items[key] = item
+    write_configs(items)
+
+
+def state():
+    return json.loads(STATE.read_text()) if STATE.exists() else {
+        "results": {}, "previews": {}, "events": []}
+
+
+def event(data, key, message):
+    data["events"].insert(0, {"time": int(time.time()), "id": key, "message": message})
+    del data["events"][50:]
+
+
+def save(method, payload, items):
+    if method == "remove":
+        key = payload["id"]
+        require(key in items, "Unknown subscription")
+        del items[key]
+        write_configs(items)
+        url_file(key).unlink(missing_ok=True)
+        data = state()
+        for field in ("results", "previews"):
+            data[field].pop(key, None)
+        atomic_write(STATE, json.dumps(data))
+        return
+    importing = method == "import_config"
+    rows = payload["subscriptions"] if importing else [payload]
+    require(isinstance(rows, list) and 1 <= len(rows) <= 32, "Invalid subscriptions")
+    for raw in rows:
+        item = validate(raw)
+        key = item["id"]
+        check_target(item, items)
+        path = url_file(key)
+        if importing and not path.exists():
+            item["enabled"] = False
+        items[key] = item
+    require(len(items) <= 32, "Too many subscriptions")
+    require(len(json.dumps(items, ensure_ascii=False).encode()) <= 131072, "Settings too large")
+    url = "" if importing else payload.get("url", "")
+    if url:
+        check_url(url)
+        previous = path.read_text() if path.exists() else None
+        atomic_write(path, url + "\n")
+    elif not importing:
+        require(path.exists() or not item["enabled"], "Subscription URL required")
+    try:
+        write_configs(items)
+    except Exception:
+        if url:
+            if previous is None:
+                path.unlink(missing_ok=True)
+            else:
+                atomic_write(path, previous)
+        raise
+
+
+def load_engine():
+    loader = importlib.machinery.SourceFileLoader("podkop_sync", str(ENGINE))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    sys.modules[loader.name] = module
+    loader.exec_module(module)
+    return module
+
+
+def worker(job):
+    data = state()
+    method = job["method"]
+    rows = job["rows"]
+    try:
+        engine = load_engine()
+        if method == "rollback":
+            results = {"rollback": engine.rollback_subscription()}
+        else:
+            with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+                for row in rows:
+                    path = url_file(row["id"])
+                    if job.get("url"):
+                        path = Path(folder) / "preview.url"
+                        atomic_write(path, job["url"] + "\n")
+                    row["url_file"] = str(path)
+                results = engine.sync_subscriptions(rows, method)
+        for key, result in results.items():
+            if result.get("skipped"):
+                cached = data["results"].setdefault(key, {})
+                for field in ("alive", "total", "next_fetch"):
+                    if field in result:
+                        cached[field] = result[field]
+                continue
+            result["time"] = int(time.time())
+            if method == "preview":
+                data["previews"] = {key: result}
+            elif method == "probe":
+                cached = data["results"].setdefault(key, {})
+                cached.update({k: v for k, v in result.items() if k in ("alive", "total", "next_fetch", "kept", "servers")})
+            elif method != "rollback":
+                old = data["results"].get(key, {})
+                data["results"][key] = {**old, **result}
+                data["previews"].pop(key, None)
+            event(data, key, method + ": " + result.get("message", "OK"))
+        success = all(r.get("ok", True) for r in results.values())
+    except Exception as exc:
+        key = rows[0]["id"] if rows else method
+        message = method + ": " + type(exc).__name__
+        event(data, key, message)
+        if method == "preview":
+            data["previews"] = {key: {"ok": False, "message": message}}
+        success = False
+    atomic_write(STATE, json.dumps(data, ensure_ascii=False))
+    return success
+
+
+def dispatch(method, payload):
+    require(method in (*METHODS, "tick", "migrate") and isinstance(payload, dict), "Invalid method")
+    with LOCK.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            busy = False
+        except BlockingIOError:
+            busy = True
+        if method == "status":
+            data = state()
+            rows = [{**row, "has_url": url_file(key).is_file(),
+                     "status": {k: v for k, v in data["results"].get(key, {}).items()
+                                if k not in ("servers", "added", "removed")}}
+                    for key, row in configs().items()]
+            return {"ok": True, "busy": busy, "subscriptions": rows, "sections": sections(),
+                    "presets": presets(), "events": data["events"], "previews": data["previews"]}
+        require(not busy, "Busy")
+        if method == "migrate":
+            migrate()
+            return {"ok": True}
+        items = configs()
+        if method in ("save", "remove", "import_config"):
+            save(method, payload, items)
+            return {"ok": True}
+        url = ""
+        if method == "preview":
+            row = validate(payload)
+            check_target(row, items)
+            url = payload.get("url", "")
+            if url:
+                check_url(url)
+            else:
+                require(url_file(row["id"]).exists(), "Subscription URL required")
+            rows = [row]
+        elif method == "rollback":
+            rows = []
+        else:
+            key = payload.get("id")
+            rows = [row for row in items.values() if row["enabled"] and (not key or key == row["id"])]
+            if method == "tick" and not rows:
+                return {"ok": True}
+            require(rows, "No enabled subscriptions")
+        job = {"method": method, "rows": rows, "url": url}
+        if method == "tick":
+            return {"ok": worker(job)}
+        # The inherited flock covers the full job, including Podkop reload.
+        with tempfile.TemporaryFile(dir="/tmp") as stream:
+            stream.write(json.dumps(job).encode())
+            stream.seek(0)
+            subprocess.Popen([sys.executable, __file__, "worker"], stdin=stream,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             pass_fds=(lock.fileno(),), start_new_session=True)
+        return {"ok": True}
+
+
+def main():
+    sys.dont_write_bytecode = True
+    os.umask(0o077)
+    command = sys.argv[1]
+    if command == "list":
+        print(json.dumps({name: {"payload": "string"} for name in METHODS}))
+        return 0
+    if command == "worker":
+        return 0 if worker(json.load(sys.stdin)) else 1
+    try:
+        if command == "call":
+            method = sys.argv[2]
+            require(method in METHODS, "Invalid RPC")
+            request = json.load(sys.stdin)
+            result = dispatch(method, json.loads(request.get("payload", "{}")))
+        else:
+            require(command in ("tick", "migrate"), "Invalid command")
+            result = dispatch(command, {})
+    except Invalid as exc:
+        result = {"ok": False, "message": str(exc)}
+    except Exception as exc:
+        result = {"ok": False, "message": "Invalid request or configuration: " + type(exc).__name__}
+    if command != "tick" or not result["ok"]:
+        print(json.dumps(result, ensure_ascii=False))
+    return 0 if command == "call" or result["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,48 +1,8 @@
 #!/usr/bin/env python3
-"""Подмена Blanc Extra в podkop urltest. Запускать на роутере.
+"""Synchronise VLESS subscriptions with Podkop URLTest sections.
 
-Подписку podkop сам не качает. Запрос выглядит как Happ Android 4.7.1:
-стабильные User-Agent и x-hwid (файл client.json), не wget.
-
-Cron раз в 5 минут. Каждый запуск снимает живость адресов Blanc (один
-delay-запрос на host через Clash API) и решает, идти ли в подписку:
-  • плановый опрос: Blanc просит обновление раз в час, адреса он меняет
-    около :07, поэтому опрос ставится на :12–:15 (ROTATE_OFFSET_S);
-  • внеочередной: отвечает меньше половины адресов Blanc, не чаще раза
-    в 10 минут.
-
-Прямой TLS с WAN до подписки рвётся, тогда запрос идёт через mixed
-sing-box, заголовки те же. Если mixed тоже RST (селектор сидит на мёртвой
-ноде), селектор кратко переключается на живой outbound и запрос повторён.
-Потом селектор возвращается на тот конфиг, что был выбран. На urltest
-(«авто») скрипт сам не переключает: иначе urltest берёт другую ноду.
-
-Дальше Blanc Extra → только города из KEEP_CITIES, без Whitelist.
-xhttp и старое имя splithttp оставляем: их разбирает podkop 0.7.24
-вместе с podkop-engine. Обычный sing-box такой транспорт не понимает.
-Sirius и любой другой провайдер из providers.json качаются так же,
-если на роутере лежит их url-файл. Ссылки, которые в этот заход не
-обновлялись (HoneyHole и прочие), остаются в UCI.
-В UCI и podkop reload — только если сменились адреса
-(uuid@host:port). sni и sid Blanc отдаёт новыми на каждый запрос, на адреса
-они не влияют и сами по себе reload не запускают. Исключение — внеочередной
-опрос: свежие sni/sid берутся, даже если адреса те же (не чаще раза в 30 минут).
-Reload не чаще раза в 10 минут.
-
-URL подписки в репозиторий не класть. На роутере одна строка:
-  /etc/podkop-sub/blanc.url   mode 600
-
-N/A не режет: мёртвую ноду urltest и так не выбирает. Режем города вне
-KEEP_CITIES и чужой транспорт.
-
-Метрика (textfile): hosts_alive / hosts_total — активная проба адресов
-Blanc, extra_kept — города после фильтра, не живые ответы.
-
-На роутере: /usr/bin/podkop-blanc-sync, cron `*/5 * * * *` без аргументов.
---probe: только метрика живости, без подписки.
---check: скачать и сравнить, UCI, reload и расписание не трогать.
---force: опросить сейчас, не ждать расписания.
---self-test <файл base64>: прогнать фильтр по локальному файлу подписки.
+Standalone CLI plus the Python entry points used by the LuCI worker.
+The caller must hold LOCK_PATH when running embedded synchronisation.
 """
 
 from __future__ import annotations
@@ -50,6 +10,9 @@ from __future__ import annotations
 import argparse
 import base64
 import gzip
+import io
+import importlib.machinery
+import importlib.util
 import hashlib
 import json
 import os
@@ -59,6 +22,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -105,105 +69,70 @@ ATTEMPT_FILE = STATE_DIR / "last_attempt"
 RELOAD_FILE = STATE_DIR / "last_reload"
 PENDING_RELOAD_FILE = STATE_DIR / "pending_reload"
 HWID_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
-SELECTOR_TAG = "main-out"
-URLTEST_TAG = "main-urltest-out"
-# Свои HoneyHole. Их IP не ротируется вместе с Blanc, через них и качаем подписку.
-HH_FETCH_SERVERS = frozenset({"132.243.213.233", "163.5.16.84"})
-
-# Оставляем только эти города Blanc Extra (имя в подписке содержит город).
-# 38 нод на 6 IP давали ~760 Reality-проб в час. Новые города Blanc не попадают
-# в podkop, пока их не добавят сюда. Выбор по замеру 2026-10-13: Лондон, Мадрид,
-# Загреб, Лиссабон медленные (11–18 Мбит/с против 23–30), Азия и Океания не нужны.
-KEEP_CITIES = (
-    "Цюрих",
-    "Стокгольм",
-    "Копенгаген",
-    "Франкфурт",
-    "Берлин",
-    "Амстердам",
-    "Милан",
-    "Дублин",
-    "Брюссель",
-    "Прага",
-    "Осло",
-    "Будапешт",
-    "Алматы",
-    "Нью-Йорк",
-)
+PRESET_DIR = Path(__file__).resolve().parent / "presets"
+if not PRESET_DIR.is_dir():
+    PRESET_DIR = Path("/usr/share/podkop-subscriptions/presets")
 
 
 class SyncError(Exception):
     """Отказ без записи UCI. Текст без URI и без URL подписки."""
 
 
-class Provider:
-    """Одна подписка. Секрет — в url_file, не здесь."""
-
-    def __init__(
-        self,
-        id: str,
-        prefix: str,
-        url_file: Path,
-        min_kept: int,
-        name_must_contain: str | None = None,
-        name_drop: tuple[str, ...] = (),
-        keep_cities: tuple[str, ...] | None = None,
-        transports: frozenset[str] = frozenset({"tcp"}),
-        tcp_security: frozenset[str] = frozenset({"tls", "reality"}),
-        xhttp_security: frozenset[str] = frozenset({"reality", "tls"}),
-        profile_file: Path = PROFILE_FILE,
-    ) -> None:
-        self.id = id
-        self.prefix = prefix
-        self.url_file = url_file
-        self.min_kept = min_kept
-        self.name_must_contain = name_must_contain or None
-        self.name_drop = name_drop
-        self.keep_cities = keep_cities
-        self.transports = transports
-        self.tcp_security = tcp_security
-        self.xhttp_security = xhttp_security
-        self.profile_file = profile_file
-
-
+MANAGED_CONFIG = Path("/etc/config/podkop_subscriptions")
+RPC_BRIDGE = "/usr/libexec/rpcd/podkop.subscriptions"
 PROVIDERS_FILE = Path("/etc/podkop-sub/providers.json")
 SIRIUS_URL = Path("/etc/podkop-sub/sirius.url")
 
 
+def read_preset(name: str) -> dict:
+    if name not in ("blanc", "sirius", "generic"):
+        raise SyncError("Неизвестный пресет")
+    return json.loads((PRESET_DIR / (name + ".json")).read_text(encoding="utf-8"))
+
+
+class Provider:
+    def __init__(self, config: dict):
+        pid = config.get("id")
+        if not isinstance(pid, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", pid) or pid in ("hh", "other"):
+            raise SyncError("Недопустимый идентификатор подписки")
+        self.id = pid
+        self.preset = config.get("preset", pid if pid in ("blanc", "sirius") else "generic")
+        data = {**read_preset(self.preset), **config}
+        self.section = data["section"]
+        if not re.fullmatch(r"[A-Za-z0-9_]+", self.section):
+            raise SyncError("Недопустимая секция Podkop")
+        self.prefix = data["prefix"].strip()
+        if not self.prefix or self.prefix.startswith("HoneyHole") or not self.prefix.isprintable():
+            raise SyncError("Недопустимый префикс")
+        self.enabled = data["enabled"]
+        self.interval_minutes = int(data["interval_minutes"])
+        if self.interval_minutes and not 5 <= self.interval_minutes <= 10080:
+            raise SyncError("Интервал должен быть от 5 до 10080 минут")
+        self.min_kept = int(data["min_kept"])
+        if self.min_kept < 1:
+            raise SyncError("Нужно сохранить хотя бы один сервер")
+        self.url_file = Path(data["url_file"])
+        self.profile_file = Path(data.get("profile_file") or PROFILE_FILE)
+        self.name_must_contain = data.get("name_must_contain") or ""
+        for field in ("keep_cities", "name_drop", "exclude_names", "transports",
+                      "tcp_security", "xhttp_security", "fetch_servers"):
+            values = data[field] or []
+            if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+                raise SyncError(f"{field}: нужен список строк")
+            setattr(self, field, tuple(values))
+
+
 def blanc_provider() -> Provider:
-    return Provider(
-        id="blanc",
-        prefix="BlancVPN",
-        url_file=URL_FILE,
-        min_kept=MIN_EXTRA,
-        name_must_contain="extra",
-        name_drop=("whitelist",),
-        keep_cities=KEEP_CITIES,
-        transports=frozenset({"tcp", "xhttp", "splithttp"}),
-        tcp_security=frozenset({"reality"}),
-        xhttp_security=frozenset({"reality", "tls"}),
-        profile_file=PROFILE_FILE,
-    )
+    return Provider({"id": "blanc", "url_file": URL_FILE})
 
 
 def sirius_provider() -> Provider:
-    # Короткое «рф» режется как отдельное слово, не как кусок «серфинг».
-    return Provider(
-        id="sirius",
-        prefix="SiriusVPN",
-        url_file=SIRIUS_URL,
-        min_kept=1,
-        name_drop=("whitelist", "россия", "russia", "москва", "moscow", "рф"),
-        transports=frozenset({"tcp"}),
-        tcp_security=frozenset({"tls", "reality"}),
-        xhttp_security=frozenset({"reality", "tls"}),
-        profile_file=PROFILE_FILE,
-    )
+    return Provider({"id": "sirius", "url_file": SIRIUS_URL})
 
 
-def read_providers_file() -> dict | None:
+def read_providers_file() -> dict:
     if not PROVIDERS_FILE.is_file():
-        return None
+        return {}
     try:
         data = json.loads(PROVIDERS_FILE.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -213,71 +142,33 @@ def read_providers_file() -> dict | None:
     return data
 
 
-def _tuple_field(item: dict, key: str, fallback: tuple[str, ...] | None) -> tuple[str, ...] | None:
-    if key not in item:
-        return fallback
-    value = item[key]
-    if value in (None, []):
-        return None if key == "keep_cities" else ()
-    if not isinstance(value, list) or not all(isinstance(part, str) for part in value):
-        raise SyncError(f"providers.json: {key} должен быть списком строк")
-    return tuple(value)
+def legacy_configs() -> list[dict]:
+    data = read_providers_file()
+    urls = {"blanc": URL_FILE, "sirius": SIRIUS_URL}
+    configs = {pid: {"id": pid, "url_file": path} for pid, path in urls.items()}
+    for item in data.get("providers", []):
+        if not isinstance(item, dict) or not item.get("id"):
+            raise SyncError("providers.json: у провайдера нужен id")
+        pid = item["id"]
+        if pid not in urls and not (item.get("prefix") and item.get("url_file")):
+            raise SyncError("providers.json: нужны prefix и url_file")
+        configs[pid] = {**configs.get(pid, {}), **item}
+    for config in configs.values():
+        config.setdefault("fetch_servers", data.get("fetch_servers", []))
+    return list(configs.values())
 
 
 def load_providers() -> list[Provider]:
-    """Blanc и Sirius вшиты. providers.json дописывает провайдера или перекрывает поля."""
-    specs = {spec.id: spec for spec in (blanc_provider(), sirius_provider())}
-    order = ["blanc", "sirius"]
-    data = read_providers_file()
-    if not data:
-        return [specs[key] for key in order]
-    items = data.get("providers") or []
-    if not isinstance(items, list):
-        raise SyncError("providers.json: providers должен быть списком")
-    for item in items:
-        if not isinstance(item, dict) or not str(item.get("id") or "") or not str(item.get("prefix") or ""):
-            raise SyncError("providers.json: у провайдера нужны id и prefix")
-        pid = str(item["id"])
-        if not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", pid):
-            raise SyncError("providers.json: id латиницей, со строчной буквы")
-        base = specs.get(pid)
-        url_raw = item.get("url_file")
-        url_file = Path(str(url_raw)) if url_raw else (base.url_file if base else None)
-        if url_file is None:
-            raise SyncError("providers.json: нет url_file")
-        must = item["name_must_contain"] if "name_must_contain" in item else (base.name_must_contain if base else None)
-        spec = Provider(
-            id=pid,
-            prefix=str(item["prefix"]),
-            url_file=url_file,
-            min_kept=int(item.get("min_kept", base.min_kept if base else 1)),
-            name_must_contain=str(must) if must else None,
-            name_drop=_tuple_field(item, "name_drop", base.name_drop if base else ()) or (),
-            keep_cities=_tuple_field(item, "keep_cities", base.keep_cities if base else None),
-            transports=frozenset(_tuple_field(item, "transports", tuple(base.transports) if base else ("tcp",)) or ()),
-            tcp_security=frozenset(
-                _tuple_field(item, "tcp_security", tuple(base.tcp_security) if base else ("tls", "reality")) or ()
-            ),
-            xhttp_security=frozenset(
-                _tuple_field(item, "xhttp_security", tuple(base.xhttp_security) if base else ("reality", "tls")) or ()
-            ),
-            profile_file=Path(str(item["profile_file"])) if item.get("profile_file") else (base.profile_file if base else PROFILE_FILE),
-        )
-        if pid not in specs:
-            order.append(pid)
-        specs[pid] = spec
-    return [specs[key] for key in order]
+    return [Provider(config) for config in legacy_configs()]
 
 
 def load_fetch_servers() -> frozenset[str]:
-    """Через какие адреса качать подписку в первую очередь. Пустой список — любая живая нода."""
-    data = read_providers_file()
-    if not data or "fetch_servers" not in data:
-        return HH_FETCH_SERVERS
-    value = data["fetch_servers"]
-    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
-        raise SyncError("providers.json: fetch_servers должен быть списком строк")
-    return frozenset(value)
+    return frozenset(read_providers_file().get("fetch_servers", []))
+
+
+def owns(uri: str, spec: Provider) -> bool:
+    name = name_of(uri)
+    return uri.startswith("vless://") and (name == spec.prefix or name.startswith(spec.prefix + " · "))
 
 
 def log(message: str) -> None:
@@ -319,13 +210,11 @@ def endpoint_key(uri: str) -> str:
 
 def titled(uri: str, spec: Provider) -> str:
     name = name_of(uri)
-    if name.startswith(spec.prefix):
-        return uri
+    if owns(uri, spec):
+        return uri.split("#", 1)[0] + "#" + urllib.parse.quote(name, safe="")
     base = uri.split("#", 1)[0]
     if name:
         label = f"{spec.prefix} · {name}"
-    elif spec.id == "blanc":
-        label = "BlancVPN · Extra"
     else:
         label = spec.prefix
     return base + "#" + urllib.parse.quote(label, safe="")
@@ -346,10 +235,7 @@ def decode_subscription(raw: str) -> list[str]:
     text = raw.strip()
     if not text:
         raise SyncError("пустая подписка")
-    if "vless://" in text and not text.startswith("vless://"):
-        # смесь мусора и ссылок, всё равно пробуем base64 целиком
-        pass
-    if text.startswith("vless://"):
+    if "vless://" in text:
         body = text
     else:
         compact = re.sub(r"\s+", "", text)
@@ -366,46 +252,57 @@ def decode_subscription(raw: str) -> list[str]:
     return uris
 
 
-def filter_links(uris: list[str], spec: Provider) -> tuple[list[str], list[str]]:
-    """Вернуть (оставить, причины отказа по имени). Причины без URI."""
-    kept: list[str] = []
-    dropped: list[str] = []
-    seen: set[str] = set()
-    xhttp_ok = "xhttp" in spec.transports or "splithttp" in spec.transports
+def inspect_links(uris: list[str], spec: Provider, delays: dict[str, int]) -> tuple[list[str], list[dict]]:
+    kept = []
+    servers = []
+    seen = set()
+    if len(uris) > 1024:
+        raise SyncError("Слишком много серверов в подписке")
     for uri in uris:
+        if len(uri) > 8192 or any(not c.isprintable() for c in uri):
+            raise SyncError("Некорректная ссылка VLESS")
+        if any(c.isspace() for c in uri.partition("#")[0]):
+            raise SyncError("Некорректная ссылка VLESS")
+        parsed = urllib.parse.urlsplit(uri)
+        if not parsed.hostname or not parsed.port or not parsed.username:
+            raise SyncError("В ссылке VLESS отсутствует адрес, порт или идентификатор")
         name = name_of(uri)
-        low = name.lower()
+        if len(name) > 256 or any(ord(c) < 32 for c in name):
+            raise SyncError("Недопустимое имя сервера")
+        low = name.casefold()
         query = query_of(uri)
-        transport = (query.get("type") or "").lower()
+        transport = (query.get("type") or "tcp").lower()
         security = (query.get("security") or "").lower()
         xhttp = transport in {"xhttp", "splithttp"}
-        reason = ""
-        for token in spec.name_drop:
-            if name_dropped(low, token):
-                reason = token.casefold()
-                break
-        if not reason and xhttp and not xhttp_ok:
-            reason = f"transport {transport}"
-        elif not reason and not xhttp and transport and transport not in spec.transports:
-            reason = f"transport {transport}"
-        elif not reason and xhttp and security and security not in spec.xhttp_security:
-            reason = f"security {security}"
-        elif not reason and not xhttp and security and security not in spec.tcp_security:
-            reason = f"security {security}"
-        elif not reason and spec.name_must_contain and spec.name_must_contain.casefold() not in low:
-            reason = "не Extra" if spec.name_must_contain.casefold() == "extra" else f"не {spec.name_must_contain}"
-        elif not reason and spec.keep_cities and not any(city in name for city in spec.keep_cities):
-            reason = "не в списке"
-        if reason:
-            dropped.append(f"{reason}: {name or '(без имени)'}")
-            continue
+        allowed = spec.xhttp_security if xhttp else spec.tcp_security
         key = endpoint_key(uri)
-        if key in seen:
-            dropped.append(f"дубль: {name}")
-            continue
-        seen.add(key)
-        kept.append(titled(uri, spec))
-    return kept, dropped
+        reason = next((token.casefold() for token in spec.name_drop if name_dropped(low, token)), "")
+        if not reason:
+            if transport not in spec.transports and not (xhttp and {"xhttp", "splithttp"}.intersection(spec.transports)):
+                reason = "transport " + transport
+            elif security and security not in allowed:
+                reason = "security " + security
+            elif spec.name_must_contain and spec.name_must_contain.casefold() not in low:
+                reason = "не " + spec.name_must_contain
+            elif spec.keep_cities and not any(city in name for city in spec.keep_cities):
+                reason = "не в списке"
+            elif name in spec.exclude_names:
+                reason = "excluded"
+            elif key in seen:
+                reason = "дубль"
+        servers.append({
+            "name": name, "transport": transport, "security": security,
+            "delay": delays.get(identity_key(uri), 0), "selected": not reason, "reason": reason,
+        })
+        if not reason:
+            seen.add(key)
+            kept.append(titled(uri, spec))
+    return kept, servers
+
+
+def filter_links(uris: list[str], spec: Provider) -> tuple[list[str], list[str]]:
+    kept, servers = inspect_links(uris, spec, {})
+    return kept, [s["reason"] + ": " + (s["name"] or "(без имени)") for s in servers if s["reason"]]
 
 
 def filter_extra(uris: list[str]) -> tuple[list[str], list[str]]:
@@ -463,17 +360,22 @@ def fingerprint(uris: list[str]) -> str:
     return hashlib.sha256("\n".join(keys).encode()).hexdigest()[:16]
 
 
-def read_uci_links() -> list[str]:
+def uci(*args: str, input_text: str | None = None) -> str:
     result = subprocess.run(
-        ["uci", "get", "podkop.main.urltest_proxy_links"],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=15,
+        ["uci", "-q", *args], input=input_text, text=True,
+        capture_output=True, timeout=20,
     )
-    if result.returncode != 0:
-        raise SyncError("uci get urltest_proxy_links не удался")
-    return [part for part in result.stdout.split() if part.startswith("vless://")]
+    if result.returncode:
+        raise SyncError("Не удалось прочитать или обновить UCI Podkop")
+    return result.stdout.rstrip("\n")
+
+
+def read_uci_links(section: str = "main") -> list[str]:
+    key = "podkop." + section
+    if uci("get", key + ".connection_type") != "proxy" or uci("get", key + ".proxy_config_type") != "urltest":
+        raise SyncError(f"{section}: требуется Proxy + URLTest")
+    # Preserve every existing protocol and its original list position.
+    return uci("-d", "\n", "get", key + ".urltest_proxy_links").splitlines()
 
 
 def new_hwid() -> str:
@@ -522,8 +424,8 @@ def remember_provider_ua(header_value: str | None, path: Path = PROFILE_FILE) ->
     """Happ применяет change-user-agent из ответа и ходит с ним дальше."""
     if not header_value:
         return
-    ua = header_value.strip().splitlines()[0][:200]
-    if not ua or not path.is_file():
+    ua = header_value.strip()[:200].partition("\n")[0]
+    if not ua or not ua.isascii() or not ua.isprintable() or not path.is_file():
         return
     data = json.loads(path.read_text(encoding="utf-8"))
     if data.get("user_agent") == ua:
@@ -556,16 +458,28 @@ def mixed_proxy() -> str | None:
     return None
 
 
-def _read_response(response) -> tuple[bytes, str | None, str | None]:
+def _read_response(response) -> tuple[bytes, str | None, str | None, dict]:
     raw = response.read(BODY_LIMIT + 1)
     if len(raw) > BODY_LIMIT:
         raise SyncError("подписка слишком большая")
     if response.headers.get("Content-Encoding", "").lower() == "gzip":
-        raw = gzip.decompress(raw)
-    return raw, response.headers.get("profile-update-interval"), response.headers.get("change-user-agent")
+        with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+            raw = stream.read(BODY_LIMIT + 1)
+        if len(raw) > BODY_LIMIT:
+            raise SyncError("подписка слишком большая")
+    info = response.headers.get("subscription-userinfo", "")
+    values = {k: int(v) for k, v in re.findall(r"\b(upload|download|total|expire)\s*=\s*(\d{1,18})\b", info)}
+    usage = {}
+    if values:
+        usage = {
+            "used": values.get("upload", 0) + values.get("download", 0),
+            "total": values.get("total", 0),
+            "expire": values.get("expire", 0),
+        }
+    return raw, response.headers.get("profile-update-interval"), response.headers.get("change-user-agent"), usage
 
 
-def fetch_once(url: str, profile: dict[str, str], proxy: str | None) -> tuple[bytes, str | None, str | None]:
+def fetch_once(url: str, profile: dict[str, str], proxy: str | None) -> tuple[bytes, str | None, str | None, dict]:
     request = urllib.request.Request(url, headers=happ_headers(profile), method="GET")
     handlers = []
     if proxy:
@@ -638,14 +552,10 @@ def delay_of(node: dict) -> int:
 
 
 def host_of(uri: str) -> str:
-    rest = uri[len("vless://") :].split("#", 1)[0]
-    auth, _, _query = rest.partition("?")
-    _uuid, _, hostport = auth.partition("@")
-    host, _, _port = hostport.partition(":")
-    return host
+    return urllib.parse.urlsplit(uri).hostname or ""
 
 
-def probe_hosts(links: list[str], only: str = "blanc") -> tuple[int, int] | None:
+def probe_hosts(links: list[str], only: str = "blanc", spec: Provider | None = None) -> tuple[int, int] | None:
     """(живых адресов провайдера, всего). Один delay-запрос на host.
 
     История urltest при простое устаревает и показывает мёртвое живым.
@@ -656,27 +566,29 @@ def probe_hosts(links: list[str], only: str = "blanc") -> tuple[int, int] | None
         return None
     first: dict[str, int] = {}
     for index, uri in enumerate(links, start=1):
-        if provider(uri) == only:
+        matches = owns(uri, spec) if spec else provider(uri) == only
+        if matches:
             first.setdefault(host_of(uri), index)
     if not first:
         return None
+    section = spec.section if spec else "main"
     query = urllib.parse.urlencode({"timeout": PROBE_TIMEOUT_MS, "url": PROBE_URL})
 
     def alive(index: int) -> bool:
-        request = urllib.request.Request(f"{base}/proxies/main-{index}-out/delay?{query}")
+        request = urllib.request.Request(f"{base}/proxies/{section}-{index}-out/delay?{query}")
         try:
             with urllib.request.urlopen(request, timeout=PROBE_TIMEOUT_MS / 1000 + 2) as response:
                 return int(json.loads(response.read().decode("utf-8")).get("delay") or 0) > 0
         except (urllib.error.URLError, TimeoutError, OSError, ValueError):
             return False
 
-    with ThreadPoolExecutor(max_workers=len(first)) as pool:
+    with ThreadPoolExecutor(max_workers=min(8, len(first))) as pool:
         results = list(pool.map(alive, first.values()))
     return sum(results), len(results)
 
 
-def choose_fetch_tag(proxies: dict, servers: dict[str, str]) -> str | None:
-    """Живая нода для повторного скачивания. Сначала свои HoneyHole, потом любой delay."""
+def choose_fetch_tag(proxies: dict, servers: dict[str, str], preferred: tuple[str, ...] = ()) -> str | None:
+    """Живая нода для повторного скачивания. Предпочтительные адреса, затем минимальная задержка."""
     nodes = proxies.get("proxies") or {}
     best_tag: str | None = None
     best_key: tuple[int, int, str] | None = None
@@ -688,7 +600,7 @@ def choose_fetch_tag(proxies: dict, servers: dict[str, str]) -> str | None:
         delay = delay_of(node)
         if delay <= 0:
             continue
-        rank = 0 if servers.get(tag) in load_fetch_servers() else 1
+        rank = 0 if servers.get(tag) in preferred else 1
         key = (rank, delay, tag)
         if best_key is None or key < best_key:
             best_key = key
@@ -696,26 +608,26 @@ def choose_fetch_tag(proxies: dict, servers: dict[str, str]) -> str | None:
     return best_tag
 
 
-def selector_now(proxies: dict | None) -> str | None:
+def selector_now(proxies: dict | None, section: str = "main") -> str | None:
     if not proxies:
         return None
-    node = (proxies.get("proxies") or {}).get(SELECTOR_TAG)
+    node = (proxies.get("proxies") or {}).get(f"{section}-out")
     if not isinstance(node, dict):
         return None
     now = node.get("now")
     return now if isinstance(now, str) else None
 
 
-def name_for_tag(tag: str | None, links: list[str]) -> str | None:
+def name_for_tag(tag: str | None, links: list[str], section: str = "main") -> str | None:
     """Имя конфига, на котором сидит селектор. Группа urltest — отдельная метка.
 
     Номер main-N-out после reload съезжает, имя в подписке остаётся.
     """
     if not tag:
         return None
-    if tag == URLTEST_TAG:
-        return URLTEST_TAG
-    match = re.fullmatch(r"main-(\d+)-out", tag)
+    if tag == f"{section}-urltest-out":
+        return f"{section}-urltest-out"
+    match = re.fullmatch(rf"{section}-(\d+)-out", tag)
     if not match:
         return None
     index = int(match.group(1)) - 1
@@ -724,23 +636,23 @@ def name_for_tag(tag: str | None, links: list[str]) -> str | None:
     return name_of(links[index]) or None
 
 
-def tag_for_saved(saved: str | None, links: list[str]) -> str | None:
+def tag_for_saved(saved: str | None, links: list[str], section: str = "main") -> str | None:
     if not saved:
         return None
-    if saved == URLTEST_TAG:
-        return URLTEST_TAG
+    if saved == f"{section}-urltest-out":
+        return f"{section}-urltest-out"
     for index, uri in enumerate(links, start=1):
         if name_of(uri) == saved:
-            return f"main-{index}-out"
+            return f"{section}-{index}-out"
     return None
 
 
-def set_selector(tag: str) -> bool:
+def set_selector(tag: str, section: str = "main") -> bool:
     base = clash_base()
     if not base:
         return False
     request = urllib.request.Request(
-        base + "/proxies/" + urllib.parse.quote(SELECTOR_TAG),
+        base + "/proxies/" + urllib.parse.quote(f"{section}-out"),
         data=json.dumps({"name": tag}).encode("utf-8"),
         method="PUT",
         headers={"Content-Type": "application/json"},
@@ -754,40 +666,40 @@ def set_selector(tag: str) -> bool:
         return False
 
 
-def hold_selector(tag: str, *, after_reload: bool) -> None:
+def hold_selector(tag: str, *, after_reload: bool, section: str = "main") -> None:
     """Дождаться, пока Clash API отдаёт нужный tag. После reload cache.db может вернуть старый pin."""
     settled = False
     for _ in range(12):
-        if selector_now(clash_proxies()) == tag:
+        if selector_now(clash_proxies(), section) == tag:
             settled = True
             break
-        set_selector(tag)
+        set_selector(tag, section)
         time.sleep(2)
     if not settled:
         log("selector на " + tag + " не встал")
         return
     if after_reload:
         time.sleep(3)
-        if selector_now(clash_proxies()) != tag:
-            set_selector(tag)
+        if selector_now(clash_proxies(), section) != tag:
+            set_selector(tag, section)
             time.sleep(1)
-    now = selector_now(clash_proxies())
+    now = selector_now(clash_proxies(), section)
     log("selector " + (now if now else "не прочитан"))
 
 
-def restore_selector(saved_name: str | None, links: list[str], *, after_reload: bool) -> None:
+def restore_selector(saved_name: str | None, links: list[str], *, after_reload: bool, section: str = "main") -> None:
     """Вернуть ручной выбор. urltest только если на нём и сидели до запуска."""
     if not saved_name:
         log("selector не читался, не трогаю")
         return
-    tag = tag_for_saved(saved_name, links)
+    tag = tag_for_saved(saved_name, links, section)
     if not tag:
         log("прежний конфиг в списке не найден, на urltest не перевожу")
         return
-    if selector_now(clash_proxies()) == tag and not after_reload:
+    if selector_now(clash_proxies(), section) == tag and not after_reload:
         log("selector " + tag)
         return
-    hold_selector(tag, after_reload=after_reload)
+    hold_selector(tag, after_reload=after_reload, section=section)
 
 
 def retryable_fetch_error(exc: SyncError) -> bool:
@@ -802,7 +714,9 @@ def fetch_subscription(
     url: str,
     profile: dict[str, str],
     profile_path: Path = PROFILE_FILE,
-) -> tuple[str, int | None]:
+    preferred: tuple[str, ...] = (),
+    allow_switch: bool = True,
+) -> tuple[str, int | None, dict]:
     # URL и hwid не логируем. urllib не светит их в argv, в отличие от wget.
     # Сначала напрямую, как телефон. Если WAN рвёт TLS или отдаёт 503 — через mixed.
     # Mixed выходит в селектор: если там мёртвая нода, берём живую и повторяем.
@@ -811,7 +725,7 @@ def fetch_subscription(
     moved = False
     try:
         try:
-            raw, interval_raw, provider_ua = fetch_once(url, profile, proxy=None)
+            raw, interval_raw, provider_ua, usage = fetch_once(url, profile, proxy=None)
         except SyncError as exc:
             if not retryable_fetch_error(exc):
                 raise
@@ -820,23 +734,24 @@ def fetch_subscription(
                 raise
             log(f"{exc}, повтор через mixed")
             try:
-                raw, interval_raw, provider_ua = fetch_once(url, profile, proxy=proxy)
+                raw, interval_raw, provider_ua, usage = fetch_once(url, profile, proxy=proxy)
             except SyncError as mixed_exc:
-                if not retryable_fetch_error(mixed_exc):
+                if not allow_switch or not retryable_fetch_error(mixed_exc):
                     raise
-                tag = choose_fetch_tag(clash_proxies() or {}, outbound_servers())
-                if not tag or not set_selector(tag):
+                tag = choose_fetch_tag(clash_proxies() or {}, outbound_servers(), preferred)
+                if not previous or not tag or not set_selector(tag):
                     raise mixed_exc
                 moved = tag != previous
                 log(f"{mixed_exc}, повтор через {tag}")
-                raw, interval_raw, provider_ua = fetch_once(url, profile, proxy=proxy)
+                raw, interval_raw, provider_ua, usage = fetch_once(url, profile, proxy=proxy)
         if not raw:
             raise SyncError("пустой ответ подписки")
-        remember_provider_ua(provider_ua, profile_path)
+        if allow_switch:
+            remember_provider_ua(provider_ua, profile_path)
         interval: int | None = None
         if interval_raw and interval_raw.strip().isdigit():
             interval = int(interval_raw.strip())
-        return raw.decode("utf-8", errors="replace"), interval
+        return raw.decode("utf-8", errors="replace"), interval, usage
     finally:
         if moved and previous:
             set_selector(previous)
@@ -913,7 +828,7 @@ def read_ts(path: Path) -> int:
 
 
 def write_ts(path: Path, value: int | None = None) -> None:
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(str(int(time.time()) if value is None else value), encoding="utf-8")
     os.replace(tmp, path)
@@ -943,50 +858,118 @@ def prune_backups() -> None:
         old.unlink(missing_ok=True)
 
 
-def write_uci(links: list[str]) -> None:
-    stamp = time.strftime("%Y%m%dT%H%M%S")
-    backup = PODKOP_UCI.parent / f"{BACKUP_PREFIX}{stamp}"
-    shutil.copy2(PODKOP_UCI, backup)
-    os.chmod(backup, 0o600)
+def ensure_clean() -> None:
+    if uci("changes", "podkop"):
+        raise SyncError("В Podkop есть несохранённые изменения")
+
+
+def backup_config() -> Path:
+    backup = PODKOP_UCI.with_name(BACKUP_PREFIX + time.strftime("%Y%m%dT%H%M%S") + f"-{time.time_ns()}")
+    with backup.open("xb") as dest:
+        os.fchmod(dest.fileno(), 0o600)
+        dest.write(PODKOP_UCI.read_bytes())
     prune_backups()
-    try:
-        subprocess.run(
-            ["uci", "-q", "delete", "podkop.main.urltest_proxy_links"],
-            check=False,
-            timeout=15,
-        )
-        for uri in links:
-            subprocess.run(
-                ["uci", "add_list", f"podkop.main.urltest_proxy_links={uri}"],
-                check=True,
-                timeout=15,
-            )
-        subprocess.run(["uci", "commit", "podkop"], check=True, timeout=15)
-    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-        shutil.copy2(backup, PODKOP_UCI)
-        subprocess.run(["uci", "revert", "podkop"], check=False, timeout=15)
-        raise SyncError("запись UCI не удалась, вернул бэкап файла") from exc
+    return backup
+
+
+def replace_config(source: Path) -> None:
+    with tempfile.NamedTemporaryFile(dir=PODKOP_UCI.parent, delete=False) as tmp:
+        tmp.write(source.read_bytes())
+    os.replace(tmp.name, PODKOP_UCI)
+
+
+def write_uci(changes: dict[str, list[str]], before: dict[str, list[str]]) -> Path:
+    # A private UCI delta prevents a failed update from discarding another editor's changes.
+    ensure_clean()
+    backup = backup_config()
+    with tempfile.TemporaryDirectory() as directory:
+        candidate = Path(directory) / "podkop"
+        delta = Path(directory) / "delta"
+        delta.mkdir()
+        shutil.copyfile(backup, candidate)
+        options = ("-c", directory, "-P", str(delta))
+        commands = []
+        for section, links in changes.items():
+            key = f"podkop.{section}.urltest_proxy_links"
+            commands.append("delete " + key)
+            for uri in links:
+                if any(c in uri for c in ("\r", "\n", "\0")):
+                    raise SyncError("Недопустимая ссылка в URLTest")
+                quoted = uri.replace("'", "'\\''")
+                commands.append(f"add_list {key}='{quoted}'")
+        commands.append("commit podkop")
+        uci(*options, "batch", input_text="\n".join(commands) + "\n")
+        for section, links in changes.items():
+            staged = uci(*options, "-d", "\n", "get", f"podkop.{section}.urltest_proxy_links")
+            if staged.splitlines() != links:
+                raise SyncError("Проверка списка UCI не пройдена")
+            if read_uci_links(section) != before[section]:
+                raise SyncError("Список Podkop изменился во время синхронизации")
+        ensure_clean()
+        if PODKOP_UCI.read_bytes() != backup.read_bytes():
+            raise SyncError("Конфигурация Podkop изменилась во время синхронизации")
+        write_ts(PENDING_RELOAD_FILE)
+        replace_config(candidate)
+    return backup
 
 
 def reload_podkop() -> None:
     subprocess.run(
-        ["/usr/bin/podkop", "reload"],
-        check=True,
-        timeout=RELOAD_TIMEOUT_S,
+        ["/usr/bin/podkop", "reload"], check=True,
+        timeout=RELOAD_TIMEOUT_S, capture_output=True,
     )
-
-
-def apply_uci_and_reload(links: list[str]) -> None:
-    # Marker precedes UCI commit so a crash between commit and reload is recoverable.
-    write_ts(PENDING_RELOAD_FILE)
-    write_uci(links)
-    retry_reload()
 
 
 def retry_reload() -> None:
     write_ts(RELOAD_FILE)
     reload_podkop()
-    PENDING_RELOAD_FILE.unlink()
+    PENDING_RELOAD_FILE.unlink(missing_ok=True)
+
+
+def reload_or_restore(backup: Path) -> None:
+    try:
+        retry_reload()
+    except (OSError, subprocess.SubprocessError) as exc:
+        replace_config(backup)
+        try:
+            retry_reload()
+        except (OSError, subprocess.SubprocessError) as second:
+            raise SyncError("Конфигурация восстановлена, повторный reload не удался") from second
+        raise SyncError("Ошибка reload, предыдущая конфигурация восстановлена") from exc
+
+
+def apply_uci_and_reload(changes: dict[str, list[str]], before: dict[str, list[str]]) -> None:
+    proxies = clash_proxies()
+    saved = {s: name_for_tag(selector_now(proxies, s), before[s], s) for s in changes}
+    backup = write_uci(changes, before)
+    try:
+        reload_or_restore(backup)
+    except SyncError:
+        for section, name in saved.items():
+            if name:
+                restore_selector(name, before[section], after_reload=True, section=section)
+        raise
+    for section, name in saved.items():
+        if name:
+            restore_selector(name, changes[section], after_reload=True, section=section)
+
+
+def rollback_subscription() -> dict:
+    try:
+        ensure_clean()
+        backups = sorted(PODKOP_UCI.parent.glob(BACKUP_PREFIX + "*"), reverse=True)
+        if not backups:
+            raise SyncError("Нет резервных копий Podkop")
+        target = backups[0]
+        if not target.is_file() or target.is_symlink() or not target.stat().st_size:
+            raise SyncError("Резервная копия недоступна")
+        previous = backup_config()
+        write_ts(PENDING_RELOAD_FILE)
+        replace_config(target)
+        reload_or_restore(previous)
+        return {"ok": True, "changed": True, "message": "Восстановлена предыдущая конфигурация Podkop"}
+    except (OSError, SyncError, subprocess.SubprocessError) as exc:
+        return failure(exc)
 
 
 GAUGE_ORDER = (
@@ -1097,32 +1080,8 @@ def summarize(extra: list[str], dropped: list[str], hh: int, other: int, sirius:
     )
 
 
-class Fetched:
-    def __init__(
-        self,
-        spec: Provider,
-        links: list[str],
-        dropped: list[str],
-        repair: bool,
-        interval_h: int | None,
-    ) -> None:
-        self.spec = spec
-        self.links = links
-        self.dropped = dropped
-        self.repair = repair
-        self.interval_h = interval_h
-
-
-# Другие провайдеры, уже скачанные в этом тике. run_sync забирает их в ту же запись UCI.
-PENDING: list[Fetched] = []
-
-
-def other_specs() -> list[Provider]:
-    return [spec for spec in load_providers() if spec.id != "blanc" and spec.url_file.is_file()]
-
-
 def attempt_path(spec: Provider) -> Path:
-    return STATE_DIR / f"last_attempt_{spec.id}"
+    return ATTEMPT_FILE if spec.id == "blanc" else STATE_DIR / f"last_attempt_{spec.id}"
 
 
 def write_provider_metric(
@@ -1153,247 +1112,199 @@ def write_provider_metric(
         return
 
 
-def note_schedules(items: list[Fetched], *, check: bool, when: int | None = None) -> None:
-    if check:
-        return
-    now = int(time.time())
-    for item in items:
-        stamp = when if when is not None else plan_next(now, item.interval_h, failed=False)
-        write_provider_schedule(item.spec.id, stamp)
-
-
-def collect_others(check: bool, force: bool) -> list[Fetched]:
-    specs = other_specs()
-    if not specs:
-        return []
-    now = int(time.time())
-    links = read_uci_links()
-    found: list[Fetched] = []
-    for spec in specs:
-        snap = None if check else probe_hosts(links, spec.id)
-        repair = is_unhealthy(snap)
-        if not (check or force):
-            if repair:
-                if now - read_ts(attempt_path(spec)) < URGENT_GAP_S:
-                    continue
-            else:
-                due = read_provider_schedule(spec.id)
-                if due is not None and now < due:
-                    continue
-        try:
-            if not check:
-                write_ts(attempt_path(spec))
-            url = read_url(spec.url_file)
-            profile = load_profile(spec.profile_file)
-            body, interval_h = fetch_subscription(url, profile, spec.profile_file)
-            kept, dropped = filter_links(decode_subscription(body), spec)
-            if len(kept) < spec.min_kept:
-                raise SyncError(f"{spec.id} после фильтра {len(kept)} < {spec.min_kept}, UCI не трогаю")
-            found.append(Fetched(spec, kept, dropped, repair and not check, interval_h))
-        except SyncError as exc:
-            log(f"{spec.id}: отказ: {exc}")
-            if not check:
-                write_provider_schedule(spec.id, plan_next(now, None, failed=True))
-                write_provider_metric(spec, ok=False, changed=False, kept=None, dropped=None)
-    return found
-
-
-def apply_fetched(items: list[Fetched], *, check: bool) -> int:
-    """Записать провайдеров, которых Blanc в этот заход не забрал."""
-    if not items:
-        return 0
-    current = read_uci_links()
-    nxt = merge_links(current, {item.spec.id: item.links for item in items})
-    guard_links(current, nxt)
-    repair = any(item.repair for item in items)
-    same = True
-    for item in items:
-        old = [uri for uri in current if provider(uri) == item.spec.id]
-        if fingerprint(item.links) != fingerprint(old):
-            same = False
-        log(f"{item.spec.id} kept={len(item.links)} dropped={len(item.dropped)}")
-        if not check:
-            write_provider_metric(
-                item.spec,
-                ok=True,
-                changed=False,
-                kept=len(item.links),
-                dropped=len(item.dropped),
-            )
-    if check or (same and not repair):
-        note_schedules(items, check=check)
-        log("check only" if check else "без reload")
-        return 0
-    since = int(time.time()) - read_ts(RELOAD_FILE)
-    gap = TOKEN_REFRESH_GAP_S if same else RELOAD_GAP_S
-    if since < gap:
-        note_schedules(items, check=False, when=int(time.time()) + gap - since)
-        log(f"reload был {since // 60} мин назад, жду")
-        return 0
-    try:
-        apply_uci_and_reload(nxt)
-    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
-        log("UCI уже новый, podkop reload не удался")
-        note_schedules(items, check=False)
-        return 1
-    for item in items:
-        write_provider_metric(
-            item.spec,
-            ok=True,
-            changed=True,
-            kept=len(item.links),
-            dropped=len(item.dropped),
-        )
-    note_schedules(items, check=False)
-    log("uci записан, podkop reload")
-    return 0
-
-
-def run_sync(check: bool, repair: bool, snap: tuple[int, int] | None) -> int:
-    """Скачать подписку Blanc и при необходимости обновить UCI.
-
-    repair — Blanc не отвечает, нужны свежие sni/sid, даже если адреса те же.
-    PENDING, если он ещё не пуст, попадает в ту же запись, что и Blanc.
-    """
-    global PENDING
-    if not URL_FILE.is_file():
-        if PENDING:
-            log("нет blanc.url, Blanc не трогаю")
-            return 0
-        raise SyncError(f"нет {URL_FILE}")
-    url = read_url()
-    profile = load_profile()
-    # Имя снимаем до fetch: повтор через живую ноду временно двигает селектор.
-    current = read_uci_links()
-    saved_name = name_for_tag(selector_now(clash_proxies()), current)
-    if not check:
-        write_ts(ATTEMPT_FILE)
-    try:
-        body, interval_h = fetch_subscription(url, profile)
-    except SyncError:
-        if not check:
-            write_schedule(plan_next(int(time.time()), None, failed=True))
-        raise
-    extra, dropped = filter_extra(decode_subscription(body))
-    more_items = list(PENDING)
-    more = {item.spec.id: item.links for item in more_items}
-    if any(item.repair for item in more_items):
-        repair = True
-    nxt, hh, other, sirius = build_next(current, extra, more)
-    PENDING = []
-    hosts_same = fingerprint(extra) == fingerprint(
-        [uri for uri in current if provider(uri) == "blanc"]
-    )
-    for item in more_items:
-        old = [uri for uri in current if provider(uri) == item.spec.id]
-        if fingerprint(item.links) != fingerprint(old):
-            hosts_same = False
-        log(f"{item.spec.id} kept={len(item.links)} dropped={len(item.dropped)}")
-    nxt_fetch = plan_next(int(time.time()), interval_h, failed=False)
-    if not check:
-        write_schedule(nxt_fetch)
-    log(summarize(extra, dropped, len(hh), len(other), len(sirius)))
-    log("hosts " + ("same" if hosts_same else "changed") + (", repair" if repair else ""))
-
-    def state(ok: bool, changed: bool) -> None:
-        write_state(
-            ok=ok,
-            changed=changed,
-            kept=len(extra),
-            dropped=len(dropped),
-            next_fetch=nxt_fetch,
-            live=snap,
-        )
-
-    if check or (hosts_same and not repair):
-        if not check:
-            state(ok=True, changed=False)
-        note_schedules(more_items, check=check)
-        log("check only" if check else "без reload")
-        if not check:
-            restore_selector(saved_name, current, after_reload=False)
-        return 0
-    gap = TOKEN_REFRESH_GAP_S if hosts_same else RELOAD_GAP_S
-    since = int(time.time()) - read_ts(RELOAD_FILE)
-    if since < gap:
-        write_schedule(int(time.time()) + gap - since)
-        note_schedules(more_items, check=False, when=int(time.time()) + gap - since)
-        state(ok=True, changed=False)
-        log(f"reload был {since // 60} мин назад, жду")
-        restore_selector(saved_name, current, after_reload=False)
-        return 0
-    try:
-        apply_uci_and_reload(nxt)
-    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
-        log("UCI уже новый, podkop reload не удался")
-        note_schedules(more_items, check=False)
-        state(ok=False, changed=True)
-        restore_selector(saved_name, current, after_reload=False)
-        return 1
-    state(ok=True, changed=True)
-    note_schedules(more_items, check=False)
-    log("uci записан, podkop reload")
-    restore_selector(saved_name, nxt, after_reload=True)
-    return 0
-
-
 def is_unhealthy(snap: tuple[int, int] | None) -> bool:
     return snap is not None and snap[0] * 2 < snap[1]
 
 
-def tick_blanc(check: bool, force: bool) -> int:
-    """Живость Blanc и решение, пора ли в его подписку. Без файла URL Blanc пропускается."""
-    if not URL_FILE.is_file():
-        return 0
+def failure(exc: Exception) -> dict:
+    # Network, UCI and parser exceptions may contain credentials.
+    message = str(exc) if isinstance(exc, SyncError) else "Ошибка синхронизации (" + type(exc).__name__ + ")"
+    return {"ok": False, "message": message, "changed": False}
+
+
+def replace_owned(current: list[str], spec: Provider, links: list[str]) -> list[str]:
+    result = []
+    inserted = False
+    for link in current:
+        if not owns(link, spec):
+            result.append(link)
+        elif not inserted:
+            result.extend(links)
+            inserted = True
+    if not inserted:
+        result.extend(links)
+    return result
+
+
+def is_due(spec: Provider, repair: bool, now: int) -> bool:
+    if repair:
+        return now - read_ts(attempt_path(spec)) >= URGENT_GAP_S
+    return now >= (read_provider_schedule(spec.id) or 0)
+
+
+def inspect_subscription(spec: Provider, action: str, current: list[str]) -> tuple[dict, list[str]]:
     now = int(time.time())
-    snap = probe_hosts(read_uci_links())
-    if snap is not None and not check:
-        write_liveness(snap)
+    old = [uri for uri in current if owns(uri, spec)]
+    snap = None if action == "preview" else probe_hosts(current, spec=spec)
     repair = is_unhealthy(snap)
-    if not (check or force):
-        if repair:
-            if now - read_ts(ATTEMPT_FILE) < URGENT_GAP_S:
-                return 0
-            log("Blanc отвечает %d из %d адресов, внеочередной опрос" % snap)
-        else:
-            due = read_schedule()
-            if due is not None and now < due:
-                return 0
-    return run_sync(check=check, repair=repair and not check, snap=snap)
+    if snap is not None and spec.id == "blanc":
+        write_liveness(snap)
+    status = {
+        "alive": snap[0] if snap else None, "total": snap[1] if snap else len({host_of(u) for u in old}),
+        "next_fetch": read_provider_schedule(spec.id), "changed": False,
+    }
+    if action == "tick" and not is_due(spec, repair, now):
+        return {**status, "skipped": True}, []
+    proxies = (clash_proxies() or {}).get("proxies", {})
+    delays = {
+        identity_key(uri): delay_of(proxies.get(f"{spec.section}-{index}-out", {}))
+        for index, uri in enumerate(current, 1) if owns(uri, spec)
+    }
+    if action == "probe":
+        _, servers = inspect_links(old, spec, delays)
+        return {**status, "ok": True, "message": "Проверка завершена", "servers": servers, "kept": len(old)}, []
+    if action != "preview":
+        write_ts(attempt_path(spec))
+    body, interval_h, usage = fetch_subscription(
+        read_url(spec.url_file), load_profile(spec.profile_file), spec.profile_file, spec.fetch_servers,
+        allow_switch=action != "preview",
+    )
+    uris = decode_subscription(body)
+    kept, servers = inspect_links(uris, spec, delays)
+    old_keys = {identity_key(u) for u in old}
+    new_keys = {identity_key(u) for u in kept}
+    status.update({
+        "servers": servers, "usage": usage, "kept": len(kept), "dropped": len(uris) - len(kept),
+        "added": [name_of(u) for u in kept if identity_key(u) not in old_keys],
+        "removed": [name_of(u) for u in old if identity_key(u) not in new_keys],
+    })
+    if len(kept) < spec.min_kept:
+        message = f"После фильтра осталось {len(kept)}, минимум {spec.min_kept}"
+        return {**status, "ok": False, "message": message}, []
+    same = fingerprint(old) == fingerprint(kept)
+    update = not same or (repair and old != kept)
+    if action == "preview":
+        return {**status, "ok": True, "message": "Проверка завершена"}, []
+    if spec.interval_minutes:
+        status["next_fetch"] = now + spec.interval_minutes * 60
+    else:
+        status["next_fetch"] = plan_next(now, interval_h, failed=False)
+    if update:
+        allowed_at = read_ts(RELOAD_FILE) + (TOKEN_REFRESH_GAP_S if same else RELOAD_GAP_S)
+        if now < allowed_at:
+            status["next_fetch"] = allowed_at
+            return {**status, "ok": True, "message": "Обновление отложено до следующего разрешённого reload"}, []
+        return {**status, "ok": True, "message": "Обновлено", "changed": True}, kept
+    return {**status, "ok": True, "message": "Без изменений"}, []
+
+
+def record_result(spec: Provider, result: dict) -> None:
+    if result.get("skipped"):
+        return
+    if not result["ok"]:
+        result["next_fetch"] = plan_next(int(time.time()), None, failed=True)
+    write_provider_schedule(spec.id, result["next_fetch"])
+    metrics = {
+        "ok": result["ok"], "changed": result["changed"],
+        "kept": result.get("kept"), "dropped": result.get("dropped"),
+    }
+    if spec.id == "blanc":
+        write_state(**metrics, next_fetch=result["next_fetch"])
+    else:
+        write_provider_metric(spec, **metrics)
+
+
+SYNC_ERRORS = (SyncError, OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, EOFError)
+
+
+def sync_subscriptions(configs: list[dict], action: str) -> dict:
+    """One transaction and at most one normal reload for all successful updates."""
+    if action not in ("preview", "probe", "apply", "tick"):
+        raise SyncError("Неизвестная операция")
+    if action in ("apply", "tick") and PENDING_RELOAD_FILE.exists():
+        try:
+            if int(time.time()) - read_ts(RELOAD_FILE) < RELOAD_GAP_S:
+                raise SyncError("Ожидается повторный reload Podkop")
+            retry_reload()
+        except SYNC_ERRORS as exc:
+            return {c["id"]: failure(exc) for c in configs}
+    specs = {}
+    results = {}
+    current = {}
+    changes = {}
+    for config in configs:
+        pid = config["id"]
+        try:
+            spec = Provider(config)
+            if not spec.enabled and action in ("apply", "tick"):
+                results[pid] = {"skipped": True}
+                continue
+            section = spec.section
+            if pid in specs or any(s.section == section and s.prefix == spec.prefix for s in specs.values()):
+                raise SyncError("Совпадают идентификаторы или префиксы подписок")
+            specs[pid] = spec
+            if section not in current:
+                current[section] = read_uci_links(section)
+            result, kept = inspect_subscription(spec, action, current[section])
+            results[pid] = result
+            if kept:
+                changes[section] = replace_owned(changes.get(section, current[section]), spec, kept)
+        except SYNC_ERRORS as exc:
+            results[pid] = failure(exc)
+    if changes:
+        try:
+            apply_uci_and_reload(changes, current)
+        except SYNC_ERRORS as exc:
+            for result in results.values():
+                if result.get("changed"):
+                    result.update(failure(exc))
+    if action in ("apply", "tick"):
+        for pid, spec in specs.items():
+            record_result(spec, results[pid])
+    return results
+
+
+def sync_subscription(config: dict, action: str) -> dict:
+    return sync_subscriptions([config], action)[config["id"]]
+
+
+def cli_configs() -> list[dict]:
+    if not MANAGED_CONFIG.exists():
+        return [c for c in legacy_configs() if Path(c["url_file"]).is_file()]
+    loader = importlib.machinery.SourceFileLoader("podkop_rpc", RPC_BRIDGE)
+    bridge = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(bridge)
+    try:
+        return [
+            {**item, "url_file": bridge.url_file(key)}
+            for key, item in bridge.configs().items() if item["enabled"]
+        ]
+    except bridge.Invalid as exc:
+        raise SyncError("Некорректная конфигурация LuCI") from exc
 
 
 def tick(check: bool, force: bool) -> int:
-    """Каждые 5 минут: Blanc и остальные подписки, у которых есть url-файл."""
-    global PENDING
-    if not check and PENDING_RELOAD_FILE.exists():
-        if int(time.time()) - read_ts(RELOAD_FILE) < RELOAD_GAP_S:
-            return 1
-        try:
-            links = read_uci_links()
-            saved_name = name_for_tag(selector_now(clash_proxies()), links)
-            retry_reload()
-            restore_selector(saved_name, links, after_reload=True)
-        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            log("отложенный podkop reload не удался")
-            return 1
-    PENDING = collect_others(check, force)
-    other_rc = 0
-    try:
-        blanc_rc = tick_blanc(check, force)
-    finally:
-        leftover = PENDING
-        PENDING = []
-        if leftover:
-            try:
-                other_rc = apply_fetched(leftover, check=check)
-            except SyncError as exc:
-                log(f"отказ: {exc}")
-                other_rc = 1
-    return blanc_rc or other_rc
+    configs = cli_configs()
+    action = "preview" if check else "apply" if force else "tick"
+    results = sync_subscriptions(configs, action)
+    rc = 0
+    for pid, result in results.items():
+        if result.get("skipped"):
+            continue
+        if not result["ok"]:
+            log(f"{pid}: отказ: " + result["message"])
+            rc = 1
+            continue
+        field = "extra" if pid == "blanc" else "kept"
+        log(f"{pid} {field}={result['kept']} dropped={result['dropped']} " + result["message"])
+    return rc
 
 
 def run_probe() -> int:
     """Только метрика живости, без подписки. Clash API молчит — метрику не трогаем."""
+    if MANAGED_CONFIG.exists():
+        results = sync_subscriptions(cli_configs(), "probe")
+        return int(any(not result["ok"] for result in results.values()))
     snap = probe_hosts(read_uci_links())
     if snap is None:
         return 0
@@ -1412,7 +1323,7 @@ def self_test(path: Path) -> int:
 
 
 def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description="Синхронизация Blanc Extra в podkop")
+    parser = argparse.ArgumentParser(description="Синхронизация подписок Podkop")
     parser.add_argument(
         "--check",
         action="store_true",
@@ -1450,8 +1361,8 @@ def main(argv: list[str]) -> int:
             if args.probe:
                 return run_probe()
             return tick(check=args.check, force=args.force)
-        except SyncError as exc:
-            log(f"отказ: {exc}")
+        except SYNC_ERRORS as exc:
+            log("отказ: " + failure(exc)["message"])
             if not args.check:
                 write_state(ok=False, changed=False)
             return 1

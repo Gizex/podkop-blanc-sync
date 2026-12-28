@@ -1,0 +1,8 @@
+{
+	"admin/services/podkop-subscriptions": {
+		"title": "Podkop Subscriptions",
+		"order": 61,
+		"action": { "type": "view", "path": "podkop-subscriptions" },
+		"depends": { "acl": [ "luci-app-podkop-subscriptions" ] }
+	}
+}

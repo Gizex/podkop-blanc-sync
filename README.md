@@ -1,138 +1,63 @@
-# podkop-blanc-sync
+# Podkop Subscriptions
 
-Podkop на OpenWrt не умеет subscription URL: `settings.update_interval` обновляет списки доменов, не VLESS. Скрипт подменяет в urltest те подписки, для которых на роутере лежит url-файл. Имя бинарника историческое: внутри не только Blanc.
+Менеджер VLESS-подписок для [Podkop](https://github.com/itdoginfo/podkop) на OpenWrt. Добавьте ссылку в LuCI, выберите серверы и сохраните настройки. Когда провайдер сменит адреса, приложение обновит список URLTest на роутере.
 
-Вшиты два провайдера:
+Поддерживаются **BlancVPN**, **SiriusVPN** и другие провайдеры, которые отдают по HTTPS список VLESS-ссылок в виде текста или Base64. Можно подключить несколько подписок, в том числе от одного провайдера.
 
-| id | Префикс в UCI | Файл URL | Фильтр |
-| --- | --- | --- | --- |
-| `blanc` | `BlancVPN ·` | `/etc/podkop-sub/blanc.url` | только Extra, города `KEEP_CITIES`, без Whitelist |
-| `sirius` | `SiriusVPN ·` | `/etc/podkop-sub/sirius.url` | TCP + TLS/Reality, без Whitelist и без РФ |
+## Установка одной командой
 
-Нет файла — эту подписку скрипт не качает и уже лежащие ссылки не трогает. HoneyHole и любые другие имена, которые в этот заход не обновлялись, остаются на месте. HoneyHole в подписку не превращается: свои ноды по-прежнему руками.
+Нужны OpenWrt с LuCI, установленный Podkop и доступ по SSH от root. В Podkop настройте секцию **Proxy → URLTest** с существующим списком прокси.
 
-Ещё один провайдер — объект в `/etc/podkop-sub/providers.json`, без правки Python. Пример: [providers.example.json](providers.example.json).
+Выполните на роутере:
 
-Зависимостей нет, только Python 3 стандартной библиотеки. Ставится на роутер, не на рабочую машину.
+```sh
+wget -O /tmp/podkop-install.sh https://raw.githubusercontent.com/Gizex/podkop-blanc-sync/v1.0.0/install.sh && PODKOP_REF=v1.0.0 sh /tmp/podkop-install.sh install --github
+```
 
-Агенту: сначала [AGENTS.md](AGENTS.md). Там порядок установки и что нельзя трогать.
+Установщик скачает приложение, при необходимости поставит Python 3 и добавит задание cron. При обновлении со старого скрипта он подхватит существующие файлы подписок и сохранит идентификатор устройства.
 
-## Что делает
+Готовые пакеты IPK для OpenWrt 24.10 и APK для 25.12 доступны в [релизах](https://github.com/Gizex/podkop-blanc-sync/releases). Для установки APK через пакетный менеджер требуется доверие к ключу сборки.
 
-Cron `*/5 * * * *` будит скрипт. Каждый запуск проверяет адреса тех провайдеров, у которых есть url-файл (один delay-запрос на host через Clash API). В подписку ходит не каждый тик, у каждого своё расписание:
+## Подключение подписки
 
-- по расписанию, когда Blanc просит обновление (часто раз в час, окно :12–:15);
-- вне очереди, если жива меньше половины адресов, не чаще раза в 10 минут.
+1. Откройте **LuCI → Сервисы → Podkop Subscriptions**. Если меню ещё не появилось, заново войдите в LuCI.
+2. Нажмите **Добавить подписку**. Выберите провайдера и секцию Podkop, вставьте HTTPS-ссылку из личного кабинета.
+3. Нажмите **Проверить подписку**. В списке видны задержка, причины исключения и изменения относительно текущего URLTest. Снимите галочки с ненужных серверов.
+4. Нажмите **Сохранить**, затем **Обновить** для немедленного применения. При изменении списка Podkop перечитает конфигурацию. VPN может кратковременно отключиться.
 
-Запрос выглядит как Happ Android 4.7.1: стабильные `User-Agent` и `x-hwid` из `/etc/podkop-sub/client.json`. Новый hwid на каждый запрос панель считает новым устройством и может отрезать подписку. Прямой TLS с WAN до подписки часто рвётся, тогда запрос идёт через локальный mixed sing-box.
-
-Фильтр Blanc — города из `KEEP_CITIES` (или `keep_cities` в `providers.json` для id `blanc`). У Sirius списка городов нет. UCI переписывается один раз за заход и вызывается `podkop reload`, только если у кого-то из обновлённых провайдеров сменились адреса `uuid@host:port`. Новые sni/sid сами по себе reload не запускают. Исключение — внеочередной опрос при мёртвых адресах, не чаще раза в 30 минут.
-
-## Файлы на роутере
-
-| Путь | Кто пишет | Что |
+| Пресет | Фильтр по умолчанию | Минимум серверов |
 | --- | --- | --- |
-| `/usr/bin/podkop-blanc-sync` | установка | скрипт, mode 755 |
-| `/etc/podkop-sub/blanc.url` | руками | Blanc, одна строка `https://…`, mode 600 |
-| `/etc/podkop-sub/sirius.url` | руками | Sirius, так же. Нет файла — Sirius в UCI не трогается |
-| `/etc/podkop-sub/providers.json` | руками | необязательно: новый провайдер или перекрытие полей |
-| `/etc/podkop-sub/client.json` | скрипт при первом запуске | hwid и User-Agent, mode 600 |
-| `/etc/crontabs/root` | установка | `*/5 * * * * /usr/bin/podkop-blanc-sync` |
-| `/var/lib/podkop-sub/` | скрипт | расписание и метки времени |
-| `/var/lib/node_exporter/podkop_blanc_sync.prom` | скрипт | метрики textfile |
-| `/etc/config/podkop.bak-blanc-sync-*` | скрипт перед записью UCI | бэкап, хранит 24 штуки, mode 600 |
+| BlancVPN (выбран при добавлении) | Extra в [выбранных городах](presets/blanc.json), без Whitelist, TCP Reality и XHTTP | 5 |
+| SiriusVPN | TCP с TLS или Reality, исключены Whitelist и [российские локации по имени](presets/sirius.json) | 1 |
+| Свой провайдер | TCP с TLS или Reality, все города | 1 |
 
-Живые URL и `client.json` в git не класть. Шаблоны: [blanc.url.example](blanc.url.example), [sirius.url.example](sirius.url.example).
+В **Фильтрах и расписании** можно изменить эти правила. Для всех городов очистите поле городов. Ручные исключения привязаны к имени сервера. Если после фильтрации осталось слишком мало серверов, приложение сохранит прежний список.
 
-## Установка
+## Как работает обновление
 
-Нужен уже работающий podkop: `connection_type=proxy`, `proxy_config_type=urltest`. Ссылки HoneyHole и Sirius заранее не обязательны. Если HoneyHole в списке уже есть, скрипт откажется записать UCI, когда после склейки их не осталось.
+- Каждые 5 минут cron проверяет доступность адресов. Интервал скачивания подписки задаётся в минутах от 5 до 10080. При значении 0 приложение учитывает интервал провайдера, по умолчанию от 6 до 18 часов.
+- Если отвечает меньше половины адресов, приложение запрашивает подписку вне расписания с интервалом от 10 минут. При сетевых ошибках оно может повторить запрос через sing-box.
+- Подписка управляет VLESS-серверами по префиксу имени в выбранной секции, например `BlancVPN · `. Для ручных записей используйте другие префиксы. При смене секции, префикса или удалении подписки старые серверы остаются в Podkop.
+- Обновления нескольких подписок применяются за один reload. При ошибке reload приложение восстанавливает предыдущий конфиг и повторяет reload. Доступны 24 последние резервные копии.
 
-Какие подписки обновлять — решает наличие url-файла, не код. Sirius включается тем же способом, что Blanc: файл `/etc/podkop-sub/sirius.url`. Чужой провайдер — секция ниже.
+## Проверка и откат
 
-Города Blanc и предпочтительные адреса, через которые качать подписку, можно не править в Python: `keep_cities` у id `blanc` и `fetch_servers` в `providers.json`. Пустой `fetch_servers` значит «любая живая нода». Нет ключа — остаются адреса HoneyHole из скрипта.
+Статус адресов, время обновления, доступные данные о трафике и журнал событий видны в LuCI. В **Настройках и восстановлении** можно экспортировать и импортировать фильтры без секретных ссылок или восстановить последнюю копию **всей конфигурации Podkop**. Перед откатом отключите проблемную подписку.
 
-```sh
-ssh router 'mkdir -p /etc/podkop-sub && chmod 700 /etc/podkop-sub'
-ssh router 'cat > /usr/bin/podkop-blanc-sync' < podkop-blanc-sync.py
-ssh router 'chmod 755 /usr/bin/podkop-blanc-sync && python3 -m py_compile /usr/bin/podkop-blanc-sync'
-```
-
-URL каждой подписки положи отдельной командой и сразу закрой mode 600. Для Blanc это `/etc/podkop-sub/blanc.url`, для Sirius — `/etc/podkop-sub/sirius.url`. Скрипт не возьмёт файл, если его могут читать не только root. `client.json` один на все подписки: личность Happ, не пароль провайдера.
-
-Одна строка cron. Повторная установка не должна добавлять вторую.
-
-```sh
-ssh router 'grep -q "^[^#]* /usr/bin/podkop-blanc-sync$" /etc/crontabs/root || echo "*/5 * * * * /usr/bin/podkop-blanc-sync" >> /etc/crontabs/root'
-ssh router '/etc/init.d/cron enable; /etc/init.d/cron restart'
-```
-
-Перезапуск cron podkop не трогает.
-
-Первый прогон без записи UCI:
-
-```sh
-ssh router '/usr/bin/podkop-blanc-sync --check'
-```
-
-В логе будут числа `hh`, `sirius`, `extra` и имена городов. Полные `vless://` оттуда не печатай.
-
-`--force` скачивает сразу и может сделать `podkop reload`. Reload снимает nft и sing-box: SSH через этот же podkop обрывается. Команду давай только после явного согласия и в фоне, проверку — новой сессией.
-
-## Другой провайдер
-
-Тот же запрос, что у Blanc: заголовки Happ, ответ base64 или список `vless://`. В `/etc/podkop-sub/providers.json` дописывается объект, вшитые Blanc и Sirius из-за этого не пропадают. Поля, которых нет в объекте, остаются как у вшитого провайдера с тем же `id`.
-
-```json
-{
-  "providers": [
-    {
-      "id": "example",
-      "prefix": "ExampleVPN",
-      "url_file": "/etc/podkop-sub/example.url",
-      "min_kept": 1,
-      "name_drop": ["whitelist"],
-      "transports": ["tcp"],
-      "tcp_security": ["tls", "reality"]
-    }
-  ]
-}
-```
-
-`id` — латиница со строчной буквы. `prefix` — начало имени в UCI, скрипт допишет `ExampleVPN · …`, если в подписке этого префикса ещё нет. `min_kept` — меньше узлов после фильтра, и старые ссылки этого префикса не меняются. `keep_cities` пустым списком снимает фильтр городов. `name_must_contain` оставляет только имена с этой подстрокой (`extra` у Blanc). Короткое слово в `name_drop` (до 3 букв, например `рф`) ищется отдельно, длинное — как подстрока.
-
-Дальше url-файл mode 600 и `--check`. Пока файла нет, провайдер в списке просто спит.
-
-## Ручки
-
-| Флаг | Эффект |
+| Команда на роутере | Действие |
 | --- | --- |
-| без флагов | тик cron: проба, и в подписку только если пора |
-| `--check` | скачать и сравнить, UCI, reload, метрики и расписание не трогать |
-| `--force` | опросить сейчас, не ждать расписания; может reload |
-| `--probe` | только живость адресов в метрику |
-| `--self-test FILE` | фильтр по локальному файлу подписки, без сети и UCI |
+| `podkop-blanc-sync --check` | Проверить включённые подписки без записи в Podkop |
+| `podkop-blanc-sync --force` | Запросить обновление сейчас |
+| `sh /usr/share/podkop-subscriptions/install.sh rollback` | Вернуть файлы приложения, его настройки и cron до последней установки скриптом |
+| `sh /usr/share/podkop-subscriptions/install.sh uninstall` | Удалить установленное скриптом приложение и задание cron, сохранив настройки и URL |
 
-Локальные тесты, без роутера:
+Настройки хранятся в `/etc/config/podkop_subscriptions`, URL и профиль устройства — в `/etc/podkop-sub/`. Для переноса на другой роутер после импорта укажите URL заново. Метрики для node_exporter записываются в `/var/lib/node_exporter/podkop_<id>_sync.prom`.
+
+## Разработка
 
 ```sh
-python3 -m unittest test_podkop_blanc_sync.py
+python3 -m unittest discover
+python3 scripts/test_install.py
+shellcheck install.sh scripts/build-package.sh
+sh scripts/build-package.sh /path/to/openwrt-sdk
 ```
-
-## Откат
-
-Скрипт перед записью копирует `/etc/config/podkop` в `/etc/config/podkop.bak-blanc-sync-<время>`. Вернуть файл бэкапа на место и сделать `podkop reload` (reload снова оборвёт сессию через podkop). `client.json` не удалять: тот же hwid нужен и после отката.
-
-## Метрики
-
-Файл `/var/lib/node_exporter/podkop_blanc_sync.prom`:
-
-- `podkop_blanc_sync_ok` — последний заход в подписку удался
-- `podkop_blanc_sync_changed` — был reload
-- `podkop_blanc_sync_extra_kept` / `extra_dropped` — города после фильтра, не живые ответы
-- `podkop_blanc_sync_hosts_alive` / `hosts_total` — активная проба адресов Blanc
-- `podkop_blanc_sync_next_fetch_unixtime` — когда скрипт пойдёт в подписку Blanc снова
-
-У остальных провайдеров свой файл `/var/lib/node_exporter/podkop_<id>_sync.prom` с `ok`, `changed`, `extra_kept`, `extra_dropped`. Расписание каждого лежит в `/var/lib/podkop-sub/schedule.json` в объекте `providers`, ключ Blanc по-прежнему `next_fetch`.
-
-После успешной записи UCI маркер `pending_reload` сохраняется до успешного reload. При ошибке следующий обычный тик повторяет reload спустя минимум 10 минут, даже если список подписок уже совпадает. При `--check` повтор не выполняется.
