@@ -71,5 +71,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 ../scripts/update.py "$GITHUB_REF_NAME" perekop.json
-          sha256sum *.ipk *.apk perekop.json > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --repo "$GITHUB_REPOSITORY" *.ipk *.apk perekop.json SHA256SUMS
+          sha256sum *.ipk *.apk perekop.json perekop-release.json > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --repo "$GITHUB_REPOSITORY" *.ipk *.apk perekop.json perekop-release.json SHA256SUMS

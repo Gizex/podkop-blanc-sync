@@ -7,7 +7,8 @@ import time
 import urllib.request
 
 REPO = "Gizex/podkop-blanc-sync"
-API = f"https://api.github.com/repos/{REPO}/releases/latest"
+RELEASES = f"https://github.com/{REPO}/releases"
+MANIFEST = f"{RELEASES}/latest/download/perekop-release.json"
 ASSET = "perekop.json"
 CACHE = Path("/var/lib/podkop-sub/software.json")
 VERSION = Path(__file__).with_name("VERSION")
@@ -50,17 +51,16 @@ def fetch(url):
 
 
 def latest(current):
-    release = json.loads(fetch(API))
-    tag = release["tag_name"]
-    if release["draft"] or release["prerelease"] or not number(tag)[-1]:
+    release = json.loads(fetch(MANIFEST))
+    tag = release["version"]
+    if not number(tag)[-1]:
         raise ValueError("Not a stable release")
+    digest = release["digest"]
+    if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
+        raise ValueError("Missing SHA-256")
     info = {"latest": tag}
     if number(tag) > number(current):
-        asset = next(a for a in release["assets"] if a["name"] == ASSET)
-        digest = asset["digest"]
-        if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
-            raise ValueError("Missing SHA-256")
-        info.update(digest=digest, notes=(release.get("body") or "")[:2000])
+        info.update(digest=digest, notes=release["notes"][:2000])
     return info
 
 
@@ -77,7 +77,7 @@ def run(manager, version=None, scheduled=False):
             if (not previous["available"] or info["latest"] != version or
                     previous.get("latest") != version or info.get("digest") != previous["digest"]):
                 raise ValueError("Release changed")
-            data = fetch(f"https://github.com/{REPO}/releases/download/{version}/{ASSET}")
+            data = fetch(f"{RELEASES}/download/{version}/{ASSET}")
             if "sha256:" + hashlib.sha256(data).hexdigest() != info["digest"]:
                 raise ValueError("Checksum mismatch")
             files = {key: value.encode() for key, value in json.loads(data).items()}
@@ -103,3 +103,7 @@ if __name__ == "__main__":
     if len(data) > LIMIT:
         raise ValueError("Oversized release")
     Path(sys.argv[2]).write_bytes(data)
+    notes = (manage.SOURCE / "CHANGELOG.md").read_text().partition(f"## [{tag}]")[2]
+    notes = notes.split("\n## ", 1)[0].strip()[:2000]
+    manifest = {"version": tag, "digest": "sha256:" + hashlib.sha256(data).hexdigest(), "notes": notes}
+    Path(sys.argv[2]).with_name("perekop-release.json").write_text(json.dumps(manifest, ensure_ascii=False))
