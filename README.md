@@ -9,7 +9,7 @@
 Подключитесь по SSH к роутеру с OpenWrt и LuCI. Выполните от root
 
 ```sh
-wget -O /tmp/podkop-install.sh https://raw.githubusercontent.com/Gizex/podkop-blanc-sync/v1.2.1/install.sh && PODKOP_REF=v1.2.1 sh /tmp/podkop-install.sh install --github
+wget -O /tmp/podkop-install.sh https://raw.githubusercontent.com/Gizex/podkop-blanc-sync/v1.2.2/install.sh && PODKOP_REF=v1.2.2 sh /tmp/podkop-install.sh install --github
 ```
 
 Установщик добавит Python 3 и задание cron. Если Podkop отсутствует, запустится его официальный установщик с выбором параметров. Для XHTTP нужен совместимый движок, например podkop-engine. Если Podkop уже установлен, Perekop использует текущую конфигурацию. При обновлении сохраняются подписки и идентификатор устройства.

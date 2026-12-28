@@ -450,14 +450,36 @@ def remember_provider_ua(header_value: str | None, path: Path = PROFILE_FILE) ->
     os.replace(tmp, path)
 
 
+def runtime_config() -> dict:
+    """Use the configuration selected by the installed sing-box service."""
+    path = SING_BOX_CONFIG
+    for option in ("sing-box.main.conffile", "podkop.settings.config_path"):
+        try:
+            configured = uci("get", option)
+        except (SyncError, OSError, subprocess.SubprocessError):
+            continue
+        if configured and Path(configured).is_absolute():
+            path = Path(configured)
+            break
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def clash_settings() -> dict:
+    return (runtime_config().get("experimental") or {}).get("clash_api") or {}
+
+
+def clash_headers() -> dict:
+    secret = clash_settings().get("secret")
+    return {"Authorization": "Bearer " + secret} if secret else {}
+
+
 def mixed_proxy() -> str | None:
     """Локальный mixed sing-box. Прямой TLS до подписки с WAN режется (RST)."""
-    if not SING_BOX_CONFIG.is_file():
-        return None
-    try:
-        data = json.loads(SING_BOX_CONFIG.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
+    data = runtime_config()
     for inbound in data.get("inbounds") or []:
         if not isinstance(inbound, dict) or inbound.get("type") != "mixed":
             continue
@@ -509,17 +531,15 @@ def fetch_once(url: str, profile: dict[str, str], proxy: str | None) -> tuple[by
 
 
 def clash_base() -> str | None:
-    if not SING_BOX_CONFIG.is_file():
-        return None
-    try:
-        data = json.loads(SING_BOX_CONFIG.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    listen = str(((data.get("experimental") or {}).get("clash_api") or {}).get("external_controller") or "")
+    listen = str(clash_settings().get("external_controller") or "")
     if not listen or ":" not in listen:
         return None
     if listen.startswith(":"):
         listen = "127.0.0.1" + listen
+    elif listen.startswith("0.0.0.0:"):
+        listen = "127.0.0.1:" + listen.rsplit(":", 1)[1]
+    elif listen.startswith("[::]:"):
+        listen = "[::1]:" + listen.rsplit(":", 1)[1]
     return "http://" + listen
 
 
@@ -527,7 +547,7 @@ def clash_proxies() -> dict | None:
     base = clash_base()
     if not base:
         return None
-    request = urllib.request.Request(base + "/proxies", method="GET")
+    request = urllib.request.Request(base + "/proxies", method="GET", headers=clash_headers())
     try:
         with urllib.request.urlopen(request, timeout=5) as response:
             payload = json.loads(response.read().decode("utf-8"))
@@ -537,12 +557,7 @@ def clash_proxies() -> dict | None:
 
 
 def outbound_servers() -> dict[str, str]:
-    if not SING_BOX_CONFIG.is_file():
-        return {}
-    try:
-        data = json.loads(SING_BOX_CONFIG.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
+    data = runtime_config()
     servers: dict[str, str] = {}
     for outbound in data.get("outbounds") or []:
         if not isinstance(outbound, dict) or outbound.get("type") != "vless":
@@ -595,9 +610,10 @@ def probe_delays(base: str, tags: list[str]) -> dict[str, int]:
     if not tags:
         return {}
     query = urllib.parse.urlencode({"timeout": PROBE_TIMEOUT_MS, "url": PROBE_URL})
+    headers = clash_headers()
 
     def measure(tag: str) -> int:
-        request = urllib.request.Request(f"{base}/proxies/{urllib.parse.quote(tag, safe='')}/delay?{query}")
+        request = urllib.request.Request(f"{base}/proxies/{urllib.parse.quote(tag, safe='')}/delay?{query}", headers=headers)
         try:
             with urllib.request.urlopen(request, timeout=PROBE_TIMEOUT_MS / 1000 + 2) as response:
                 return max(0, int(json.load(response).get("delay") or 0))
@@ -676,7 +692,7 @@ def set_selector(tag: str, section: str = "main") -> bool:
         base + "/proxies/" + urllib.parse.quote(f"{section}-out"),
         data=json.dumps({"name": tag}).encode("utf-8"),
         method="PUT",
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", **clash_headers()},
     )
     try:
         with urllib.request.urlopen(request, timeout=5) as response:

@@ -35,6 +35,39 @@ def uri(name: str, host: str = "h", extra: str = "") -> str:
     return f"vless://u@{host}:443?security=reality&type=tcp&sni=x&sid=1{extra}#" + urllib.parse.quote(name)
 
 
+class ClashConfigTest(unittest.TestCase):
+    def test_custom_path_and_authenticated_clash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "custom.json"
+            config.write_text(json.dumps({"experimental": {"clash_api": {
+                "external_controller": "0.0.0.0:9090", "secret": "test-secret"
+            }}}))
+            def response(request, timeout):
+                self.assertEqual(request.get_header("Authorization"), "Bearer test-secret")
+                self.assertTrue(request.full_url.startswith("http://127.0.0.1:9090/"))
+                value = mock.MagicMock()
+                value.__enter__.return_value = value
+                value.read.return_value = b'{"delay": 120, "proxies": {}}'
+                value.status = 204
+                return value
+            with (mock.patch.object(sync, "uci", return_value=str(config)) as uci,
+                  mock.patch.object(sync.urllib.request, "urlopen", side_effect=response)):
+                self.assertEqual(sync.clash_base(), "http://127.0.0.1:9090")
+                uci.assert_called_with("get", "sing-box.main.conffile")
+                self.assertEqual(sync.clash_proxies()["proxies"], {})
+                self.assertEqual(sync.probe_delays(sync.clash_base(), ["main-1-out"]), {"main-1-out": 120})
+                self.assertTrue(sync.set_selector("main-1-out"))
+
+    def test_default_config_without_uci(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.json"
+            config.write_text('{"experimental":{"clash_api":{"external_controller":":9090"}}}')
+            with (mock.patch.object(sync, "SING_BOX_CONFIG", config),
+                  mock.patch.object(sync, "uci", side_effect=sync.SyncError("missing"))):
+                self.assertEqual(sync.clash_base(), "http://127.0.0.1:9090")
+                self.assertEqual(sync.clash_headers(), {})
+
+
 class SelectorNameTest(unittest.TestCase):
     links = [uri("HoneyHole · FI"), uri("BlancVPN · Цюрих"), uri("SiriusVPN · One")]
 

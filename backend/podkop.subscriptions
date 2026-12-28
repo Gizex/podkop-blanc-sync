@@ -238,10 +238,7 @@ def load_routes():
 
 
 def runtime(engine):
-    try:
-        return json.loads(engine.SING_BOX_CONFIG.read_text())
-    except (OSError, ValueError):
-        return {}
+    return engine.runtime_config()
 
 
 def check_dns(config):
