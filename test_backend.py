@@ -171,6 +171,36 @@ class BridgeTests(unittest.TestCase):
             self.assertFalse(self.api.worker({"method": "probe", "rows": []}))
         self.assertIn("DNS FAIL · HTTPS 1/1", self.api.state()["events"][0]["message"])
 
+    def test_runtime_fallback_diagnostics_do_not_expose_config_secrets(self):
+        from test_runtime_config import fixture
+        engine = self.engine
+        config = fixture()
+        current = self.api.ROOT / "current.json"
+        current.write_text(json.dumps(config))
+        stale = self.api.ROOT / "stale.json"
+        stale.write_text(json.dumps({"dns": {"rules": [{}] * 9}}))
+        paths = {"sing-box.main.conffile": str(self.api.ROOT / "missing.json"),
+                 "podkop.settings.config_path": str(current)}
+        with (patch.object(engine, "uci", side_effect=lambda *args: paths[args[-1]]),
+              patch.object(engine, "SING_BOX_CONFIG", stale),
+              patch.object(self.api, "read_optional", return_value=""),
+              patch.object(self.api, "load_routes") as routes):
+            routes.return_value.status.return_value = {"available": False}
+            self.assertEqual(self.api.runtime(engine), config)
+            status = self.api.dispatch("status", {})
+            self.assertEqual(status["diagnostics"]["dns_mode"], "FakeIP")
+            self.assertEqual(status["diagnostics"]["dns_rules"], 1)
+            self.assertEqual(status["diagnostics"]["route_rules"], 1)
+            self.assertEqual(status["diagnostics"]["rule_sets"], 1)
+            serialized = json.dumps(status)
+            for value in (config["experimental"]["clash_api"]["secret"],
+                          config["outbounds"][0]["uuid"], config["outbounds"][0]["server"],
+                          config["route"]["rule_set"][0]["url"], str(current)):
+                self.assertNotIn(value, serialized)
+            current.unlink()
+            status = self.api.dispatch("status", {})
+            self.assertIsNone(status["diagnostics"]["dns_rules"])
+
     def test_update_requires_advertised_version(self):
         with patch.object(self.api.subprocess, "Popen") as spawn:
             with self.assertRaises(self.api.Invalid):

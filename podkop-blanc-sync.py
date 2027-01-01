@@ -450,30 +450,55 @@ def remember_provider_ua(header_value: str | None, path: Path = PROFILE_FILE) ->
     os.replace(tmp, path)
 
 
-def runtime_config() -> dict:
-    """Use the configuration selected by the installed sing-box service."""
-    path = SING_BOX_CONFIG
+def _runtime_config_paths():
+    """UCI file paths in priority order; legacy default only without a setting."""
+    configured_any = False
+    seen = set()
     for option in ("sing-box.main.conffile", "podkop.settings.config_path"):
         try:
             configured = uci("get", option)
         except (SyncError, OSError, subprocess.SubprocessError):
             continue
-        if configured and Path(configured).is_absolute():
-            path = Path(configured)
-            break
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        if not configured:
+            continue
+        configured_any = True
+        path = Path(configured)
+        if "\0" not in configured and path.is_absolute() and path not in seen:
+            seen.add(path)
+            yield path
+    if not configured_any:
+        yield SING_BOX_CONFIG
+
+
+def runtime_config() -> dict:
+    """Read the first accessible UCI config, not proof of the running process state.
+
+    Unavailable files may fall back to the next explicit UCI path. A readable but
+    corrupt file fails closed, as does an exhausted list of explicit paths: do
+    not silently use a stale legacy config or log paths, contents or exceptions.
+    """
+    for path in _runtime_config_paths():
+        try:
+            if not path.is_file():
+                continue
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except OSError:
+            continue
+        except ValueError:
+            return {}
         return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    return {}
 
 
-def clash_settings() -> dict:
-    return (runtime_config().get("experimental") or {}).get("clash_api") or {}
+def clash_settings(config: dict | None = None) -> dict:
+    config = runtime_config() if config is None else config
+    experimental = config.get("experimental")
+    clash = experimental.get("clash_api") if isinstance(experimental, dict) else None
+    return clash if isinstance(clash, dict) else {}
 
 
-def clash_headers() -> dict:
-    secret = clash_settings().get("secret")
+def clash_headers(config: dict | None = None) -> dict:
+    secret = clash_settings(config).get("secret")
     return {"Authorization": "Bearer " + secret} if secret else {}
 
 
@@ -530,8 +555,8 @@ def fetch_once(url: str, profile: dict[str, str], proxy: str | None) -> tuple[by
         raise SyncError(f"скачивание подписки не удалось ({type(reason).__name__})") from exc
 
 
-def clash_base() -> str | None:
-    listen = str(clash_settings().get("external_controller") or "")
+def clash_base(config: dict | None = None) -> str | None:
+    listen = str(clash_settings(config).get("external_controller") or "")
     if not listen or ":" not in listen:
         return None
     if listen.startswith(":"):
@@ -544,10 +569,11 @@ def clash_base() -> str | None:
 
 
 def clash_proxies() -> dict | None:
-    base = clash_base()
+    config = runtime_config()
+    base = clash_base(config)
     if not base:
         return None
-    request = urllib.request.Request(base + "/proxies", method="GET", headers=clash_headers())
+    request = urllib.request.Request(base + "/proxies", method="GET", headers=clash_headers(config))
     try:
         with urllib.request.urlopen(request, timeout=5) as response:
             payload = json.loads(response.read().decode("utf-8"))
@@ -602,6 +628,8 @@ def probe_hosts(links: list[str], only: str = "blanc", spec: Provider | None = N
     section = spec.section if spec else "main"
     tags = [f"{section}-{index}-out" for index in first.values()]
     delays = probe_delays(base, tags)
+    if not delays:
+        return None
     return sum(delay > 0 for delay in delays.values()), len(tags)
 
 
@@ -609,8 +637,13 @@ def probe_delays(base: str, tags: list[str]) -> dict[str, int]:
     """Run the same HTTPS check for manual entries and subscription nodes."""
     if not tags:
         return {}
+    config = runtime_config()
+    # The caller may have resolved base before a reload or fallback path change.
+    # Never send the current config's secret to that previous endpoint.
+    if not base or base != clash_base(config):
+        return {}
     query = urllib.parse.urlencode({"timeout": PROBE_TIMEOUT_MS, "url": PROBE_URL})
-    headers = clash_headers()
+    headers = clash_headers(config)
 
     def measure(tag: str) -> int:
         request = urllib.request.Request(f"{base}/proxies/{urllib.parse.quote(tag, safe='')}/delay?{query}", headers=headers)
@@ -685,14 +718,15 @@ def tag_for_saved(saved: str | None, links: list[str], section: str = "main") ->
 
 
 def set_selector(tag: str, section: str = "main") -> bool:
-    base = clash_base()
+    config = runtime_config()
+    base = clash_base(config)
     if not base:
         return False
     request = urllib.request.Request(
         base + "/proxies/" + urllib.parse.quote(f"{section}-out"),
         data=json.dumps({"name": tag}).encode("utf-8"),
         method="PUT",
-        headers={"Content-Type": "application/json", **clash_headers()},
+        headers={"Content-Type": "application/json", **clash_headers(config)},
     )
     try:
         with urllib.request.urlopen(request, timeout=5) as response:
