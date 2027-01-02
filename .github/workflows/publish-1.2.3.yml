@@ -1,0 +1,81 @@
+name: Publish Perekop v1.2.3
+on:
+  push:
+    branches: ['publish/perekop-1.2.3']
+    paths: ['.github/workflows/publish-1.2.3.yml']
+env:
+  RELEASE_SHA: '77bc29c954a066c581cc701660acfd6ab2b7a9f3'
+  RELEASE_TAG: v1.2.3
+permissions:
+  contents: read
+jobs:
+  packages:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - version: 24.10.8
+            gcc: 13.3.0
+            format: ipk
+            sha256: ac4a0405d2eea821b06f93c14ba13ffa90ad0457648903df7dde02570027ab21
+          - version: 25.12.7
+            gcc: 14.3.0
+            format: apk
+            sha256: 361302a2b1b006e4391155ad604f14f394f6e2d7ce6e196a959c786158e5dde7
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '77bc29c954a066c581cc701660acfd6ab2b7a9f3'
+          persist-credentials: false
+      - name: Test
+        run: |
+          python3 -m unittest discover -v
+          python3 scripts/test_install.py
+          shellcheck install.sh scripts/build-package.sh
+      - name: Download and verify the official SDK
+        env:
+          VERSION: ${{ matrix.version }}
+          GCC: ${{ matrix.gcc }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential gawk gettext libncurses-dev libssl-dev python3-setuptools rsync unzip zstd
+          curl -fsSL --retry 3 "https://downloads.openwrt.org/releases/$VERSION/targets/x86/64/openwrt-sdk-$VERSION-x86-64_gcc-${GCC}_musl.Linux-x86_64.tar.zst" -o sdk.tar.zst
+          echo "$SHA256  sdk.tar.zst" | sha256sum -c -
+          mkdir sdk
+          tar --zstd -xf sdk.tar.zst -C sdk --strip-components=1
+      - name: Build architecture-independent package
+        run: |
+          test "$(cat VERSION)" = "$RELEASE_TAG"
+          sh scripts/build-package.sh sdk
+          mkdir dist
+          cp sdk/bin/packages/*/*/luci-app-podkop-subscriptions*.${{ matrix.format }} dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-${{ matrix.version }}
+          path: dist/
+          if-no-files-found: error
+  release:
+    needs: packages
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '77bc29c954a066c581cc701660acfd6ab2b7a9f3'
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 ../scripts/update.py "$RELEASE_TAG" perekop.json
+          sha256sum *.ipk *.apk perekop.json perekop-release.json > SHA256SUMS
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/release/v1.2.3" --jq .object.sha)" = "$RELEASE_SHA"
+          gh release create "$RELEASE_TAG" --target "$RELEASE_SHA" --generate-notes --repo "$GITHUB_REPOSITORY" *.ipk *.apk perekop.json perekop-release.json SHA256SUMS
